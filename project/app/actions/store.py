@@ -144,6 +144,7 @@ def list_actions(
     type: str | None = None,
     store_id: str | None = None,
     limit: int = 50,
+    offset: int = 0,
 ) -> list[dict[str, Any]]:
     sql = "SELECT * FROM action_log WHERE 1=1"
     args: list[Any] = []
@@ -156,8 +157,9 @@ def list_actions(
     if store_id:
         sql += " AND store_id=?"
         args.append(store_id)
-    sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+    sql += " ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"
     args.append(max(1, min(int(limit), 200)))
+    args.append(max(0, int(offset)))
     conn = _connect(db_path)
     try:
         return [_row_to_dict(r) for r in conn.execute(sql, args)]

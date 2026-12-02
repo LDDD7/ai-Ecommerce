@@ -5,9 +5,11 @@ import {
   approveAction,
   executeAction,
   getAction,
+  getActionEffect,
   getAudit,
   rejectAction,
   rollbackAction,
+  type ActionEffectResult,
   type ActionItem,
   type AuditEvent,
 } from "../api";
@@ -27,6 +29,14 @@ import { money } from "../format";
 
 /** 审批角色 */
 type Role = "staff" | "manager" | "owner";
+
+/** 效果回看的三档 + 待观察 */
+const VERDICT_TEXT: Record<string, string> = {
+  effective: "有效",
+  no_effect: "无明显变化",
+  worse: "变差",
+  pending: "待观察",
+};
 
 /** 操作人记在本地：同一个人下次打开不用重填，也不用看「operator」这种代号 */
 const OPERATOR_KEY = "storedoctor.operator";
@@ -214,8 +224,7 @@ export type ActionDetailProps = {
   canApprove?: boolean;
 };
 
-export default function ActionDetail({
-  actionId,
+export default function ActionDetail({  actionId,
   onClose,
   onChanged,
   onOpenTrace,
@@ -226,6 +235,7 @@ export default function ActionDetail({
   const operatorName = (myName ?? "").trim() || rememberedOperator;
   const [action, setAction] = useState<ActionItem | null>(null);
   const [audit, setAudit] = useState<AuditEvent[]>([]);
+  const [effect, setEffect] = useState<ActionEffectResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [opError, setOpError] = useState<string | null>(null);
@@ -242,6 +252,7 @@ export default function ActionDetail({
     setOpError(null);
     setAction(null);
     setAudit([]);
+    setEffect(null);
     setPending(null);
     setApprover(operatorName);
     setRole(roleOfUser(myRole));
@@ -252,6 +263,14 @@ export default function ActionDetail({
         if (!alive) return;
         setAction(item);
         setAudit(list.items);
+        if (item.status === "executed") {
+          // 效果回看是锦上添花：拿不到就什么都不显示，不影响审批/回滚
+          getActionEffect(actionId)
+            .then((result) => {
+              if (alive) setEffect(result);
+            })
+            .catch(() => undefined);
+        }
       })
       .catch((err: unknown) => {
         if (alive) setLoadError(errorText(err));
@@ -304,6 +323,11 @@ export default function ActionDetail({
   );
 
   const busy = pending !== null;
+  // 执行 / 回滚会改店铺状态：先点一次变「确认」，再点才真的调接口（M3：防误触）
+  const [armed, setArmed] = useState<"execute" | "rollback" | null>(null);
+  useEffect(() => {
+    setArmed(null);
+  }, [actionId, action?.status]);
   const tone = action === null ? "low" : chipTone(action.risk_level);
   const range = action?.effect?.range;
   const rangeText =
@@ -396,14 +420,24 @@ export default function ActionDetail({
           </div>
           <button
             type="button"
-            className="axd__btn axd__btn--primary"
+            className={`axd__btn ${armed === "execute" ? "axd__btn--danger" : "axd__btn--primary"}`}
             disabled={busy}
             onClick={() => {
+              if (armed !== "execute") {
+                setArmed("execute");
+                return;
+              }
+              setArmed(null);
               void run("execute", () => executeAction(action.action_id, { actor: actor.trim() || "店长" }));
             }}
           >
-            {busy ? "处理中…" : "执行"}
+            {busy ? "处理中…" : armed === "execute" ? "确认执行？" : "执行"}
           </button>
+          {armed === "execute" ? (
+            <button type="button" className="axd__btn" disabled={busy} onClick={() => setArmed(null)}>
+              取消
+            </button>
+          ) : null}
         </>
       );
     } else if (action.status === "executed") {
@@ -420,14 +454,24 @@ export default function ActionDetail({
           </div>
           <button
             type="button"
-            className="axd__btn axd__btn--ghost"
+            className={"axd__btn axd__btn--ghost" + (armed === "rollback" ? " is-armed" : "")}
             disabled={busy}
             onClick={() => {
+              if (armed !== "rollback") {
+                setArmed("rollback");
+                return;
+              }
+              setArmed(null);
               void run("rollback", () => rollbackAction(action.action_id, { actor: actor.trim() || "店长" }));
             }}
           >
-            {busy ? "处理中…" : "回滚"}
+            {busy ? "处理中…" : armed === "rollback" ? "确认回滚？" : "回滚"}
           </button>
+          {armed === "rollback" ? (
+            <button type="button" className="axd__btn" disabled={busy} onClick={() => setArmed(null)}>
+              取消
+            </button>
+          ) : null}
         </>
       );
     } else if (action.status === "rejected" || action.status === "rolled_back") {
@@ -570,8 +614,46 @@ export default function ActionDetail({
               </section>
             )}
 
-            {action.warnings.length === 0 ? null : (
+            {effect === null ? null : (
               <section className="axd__section">
+                <h3>实际效果</h3>
+                <div className={`axd__effect is-${effect.verdict}`}>
+                  <span className="axd__effectbadge">{effect.verdict_label ?? effect.verdict}</span>
+                  <span className="axd__effectnote">{effect.note}</span>
+                </div>
+                {effect.windows.length === 0 ? null : (
+                  <table className="axd__effecttable">
+                    <thead>
+                      <tr>
+                        <th>窗口</th>
+                        <th>前 7 天</th>
+                        <th>执行后</th>
+                        <th>变化</th>
+                        <th>结论</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {effect.windows.map((w) => (
+                        <tr key={w.days} className={w.ready ? undefined : "is-pending"}>
+                          <td>{w.days} 天</td>
+                          <td>{w.before === null ? "—" : w.before.toFixed(3)}</td>
+                          <td>{w.after === null ? "—" : w.after.toFixed(3)}</td>
+                          <td className={w.delta !== null && w.delta < 0 ? "is-down" : undefined}>
+                            {w.delta === null ? "—" : `${(w.delta * 100).toFixed(1)}%`}
+                          </td>
+                          <td>{VERDICT_TEXT[w.verdict] ?? w.verdict}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+                <p className="axd__note">
+                  对比指标：{effect.metric}；基准是执行日前 7 天，执行日当天不计入。
+                </p>
+              </section>
+            )}
+
+            {action.warnings.length === 0 ? null : (              <section className="axd__section">
                 <h3>警告</h3>
                 <ul className="axd__warn">
                   {action.warnings.map((warning, index) => (

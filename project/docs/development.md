@@ -48,10 +48,10 @@ cd .. && python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 project/
 ├─ app/                 后端（分层见 architecture.md §3）
-├─ tests/               50 个 test_*.py，633 项
+├─ tests/               66 个 test_*.py，832 项
 ├─ tools/               运维/自检脚本（见 §5）
 ├─ web/                 前端（React + Vite）
-│  ├─ src/views/        八视图 + 两个抽屉
+│  ├─ src/views/        十视图 + 两个抽屉
 │  ├─ src/api*.ts       按域拆的请求层
 │  └─ scripts/ui_check.mjs  CSS 类名 ↔ tsx 互查
 ├─ data/store.db        数据库（+ data/images、data/creative）
@@ -65,10 +65,10 @@ project/
 ## 4. 测试
 
 ```bash
-python -m pytest                           # 全量，约 29s（pytest.ini 已带 -q，末行会打「633 passed」）
+python -m pytest                           # 全量，约 36s（pytest.ini 已带 -q，末行会打「832 passed」）
 python -m pytest tests/test_diagnose.py    # 单文件
 python -m pytest -k "critic"               # 关键字
-python -m pytest --collect-only -q | tail -3   # 确认收集数（当前 633）
+python -m pytest --collect-only -q | tail -3   # 确认收集数（当前 832）
 ```
 
 > 别再加 `-q`：`pytest.ini` 的 `addopts` 已经有 `-q`，再加一次会变成 `-qq`，**连最后的「N passed」汇总行都不打**，看起来像没跑。
@@ -85,6 +85,7 @@ python -m pytest --collect-only -q | tail -3   # 确认收集数（当前 633）
 
 1. `conftest.py` 设 `AUTH_MODE=off`，否则 600+ 用例全 401；
 2. 需要真实数据的用例把库复制到 `project/.tmp/<name>/`，**不要用 `tmp_path`**——`%TEMP%` 在这台机器上 ACL 有问题，会 `PermissionError`；
+   > 复制出来的目录名带随机串（`uuid4`），`tests/conftest.py` 会在**会话正常结束时自动删除本次新建的随机目录**；失败时保留以便排查，三天前的残留会在下次会话开始时清掉。
 3. 共享 session 级库的用例要先 `DROP TABLE IF EXISTS users/sessions` 并 `auth._FAILS.clear()`，不然密码会串。
 
 ## 5. 自检与工具
@@ -132,6 +133,14 @@ python -m pytest --collect-only -q | tail -3   # 确认收集数（当前 633）
 4. `tests/test_actions.py`：dry-run、执行、幂等、回滚各一条；
 5. 前端 `views/ActionDetail.tsx` 的 `PARAM_LABEL` 补中文，`audit-labels.ts` 的 `TYPE_LABEL` 补名称。
 
+### 加一个平台直连配置
+
+1. 在 `project/app/ingest/remote/profiles/` 新建 `你的平台.yaml`（照抄 `shopify.yaml` 的结构）。
+2. 只允许用 canonical 字段名；一单多行就写 `explode`，组合主键用 `format` + `fallback_format`。
+3. 跑 `python -c "from app.ingest.remote import load_all_strict; load_all_strict()"`——坏配置会当场报错。
+4. 在 `tests/test_ingest_remote.py` 里加一个 MockTransport 用例（照抄 Shopify 那条），断言条数、`stopped` 与主键。
+5. 真机验证：起服务 → 「数据导入 → 平台直连」→ 试拉（不写库）→ 看前 3 行映射 → 再确认写入。
+
 ### 加接口
 
 1. 写路由（记得 `Depends(require_role(...))`，写接口至少要 manager）；
@@ -164,10 +173,25 @@ python -m pytest --collect-only -q | tail -3   # 确认收集数（当前 633）
 ## 9. 提交前清单
 
 ```bash
-python -m pytest                          # 633 passed
+python -m pytest                          # 832 passed
 python -m tools.check_all --full          # 7/7 PASS
 cd web && npx tsc --noEmit && node scripts/ui_check.mjs && cd ..
 git status                                # 确认没有 .tmp/、data/*.db-wal、__pycache__
 ```
 
 > 注：当前工作区**没有 `.git`**（`trash/20261120_.git` 是旧元数据备份）。要纳入版本控制需要自己 `git init`，`.gitignore` 已经写好（`.tmp/`、`data/*.db*`、`web/node_modules`、`web/dist`）。
+
+## 两域边界（Studio）
+
+Studio（生产域）在 `app/studio/`，和经营分析是**同一个仓库、两个域**。规则只有两条，
+但都是测试强制的（`tests/test_domain_boundaries.py`）：
+
+1. **分析域只能经 `app.studio.ports` 调 Studio**：`from app.studio import ports` 或
+   `from app.studio.ports import request_creative` 都可以；`from app.studio.store import ...`
+   会直接红。
+2. **Studio 只能依赖 kernel**：`core` / `data` / `metrics` / `ingest` / `vision`。
+   import `diagnose` / `orchestrator` / `actions` / `query` / `playbook` / `retrieval` /
+   `creative` 都会红。
+
+唯一的例外是 `app/main.py`（组合根，要挂路由）。要加一条跨域能力，先加 `ports.py` 的函数，
+再在两边接——不要图省事直接 import 对面的 store。

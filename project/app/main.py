@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -20,9 +21,10 @@ from app.api.auth_routes import router as auth_router
 from app.api.creative_routes import router as creative_router
 from app.api.promo_routes import router as promo_router
 from app.api.routes import router
-from app.core import auth
+from app.core import auth, budget, observability
 from app.core.config import get_settings
 from app.ingest.api import router as ingest_router
+from app.studio.api import router as studio_router
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 
@@ -39,8 +41,35 @@ _ALLOWED_FIELDS = {
 }
 
 
+def _warm_retrieval() -> None:
+    """后台预热检索模型（bge-m3 首次加载要十几秒）。
+
+    放在线程里跑，不阻塞启动；失败只记一行日志，检索会自动退回 FTS。
+    """
+    try:
+        from app.retrieval import embed
+
+        started = time.perf_counter()
+        ok = embed.preload()
+        elapsed = (time.perf_counter() - started) * 1000
+        if ok:
+            print(f"[retrieval] 向量模型已就绪（{elapsed:.0f}ms）", flush=True)
+        else:
+            print("[retrieval] 向量模型不可用，检索使用 FTS", flush=True)
+    except Exception as exc:  # 预热失败不能拖垮服务
+        print(f"[retrieval] 预热失败：{exc}", flush=True)
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
+
+    # 组装根负责接两域：Studio 采纳素材时要建一条 `swap_creative` 待审动作，
+    # 但 Studio 不允许 import 分析域（见 tests/test_domain_boundaries.py），
+    # 所以动作工厂在这里注入，而不是在 app/studio 里。
+    from app.actions.store import create_action as _create_action
+    from app.studio import service as _studio_service
+
+    _studio_service.register_action_factory(_create_action)
 
     @asynccontextmanager
     async def _lifespan(app: FastAPI):
@@ -63,6 +92,11 @@ def create_app() -> FastAPI:
         yield
 
     app = FastAPI(title="StoreDoctor 店诊 Agent", version="0.1.0", lifespan=_lifespan)
+
+    # 后台预热检索模型：第一次点「问诊 / 策略」不要卡十几秒。
+    import threading as _threading
+
+    _threading.Thread(target=_warm_retrieval, name="warm-retrieval", daemon=True).start()
 
     app.add_middleware(
         CORSMiddleware,
@@ -93,7 +127,42 @@ def create_app() -> FastAPI:
                 status_code=401, content={"error": "unauthorized", "message": "请先登录"}
             )
         request.state.user = user
+        # LLM 日预算按人计数：把操作人放进 contextvar，工具线程里也能读到。
+        budget.ACTOR.set(user.name)
         return await call_next(request)
+
+    @app.middleware("http")
+    async def _observe(request: Request, call_next):
+        """请求 ID + 耗时统计：慢请求（>=1s）进日志与 health，调用方拿得到 X-Request-ID。
+
+        注意顺序：后加的 middleware 在外层，所以这个要放在 `_require_login` 之后，
+        401/403 也能被计数并带上请求 ID。
+        """
+        rid = observability.new_request_id(request.headers.get(observability.REQUEST_ID_HEADER))
+        request.state.request_id = rid
+        started = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception:
+            elapsed = (time.perf_counter() - started) * 1000
+            observability.RECORDER.record(
+                path=request.url.path,
+                method=request.method,
+                status=500,
+                ms=elapsed,
+                request_id=rid,
+            )
+            raise
+        elapsed = (time.perf_counter() - started) * 1000
+        observability.RECORDER.record(
+            path=request.url.path,
+            method=request.method,
+            status=response.status_code,
+            ms=elapsed,
+            request_id=rid,
+        )
+        response.headers[observability.REQUEST_ID_HEADER] = rid
+        return response
 
     @app.exception_handler(RequestValidationError)
     async def _validation_handler(request: Request, exc: RequestValidationError):
@@ -111,7 +180,10 @@ def create_app() -> FastAPI:
                 if allowed:
                     msg += f"；只接受 {allowed}"
             errors.append({"loc": loc, "msg": msg})
-        return JSONResponse(status_code=400, content={"error": "invalid_spec", "detail": errors})
+        # 只有查询接口的错误码叫 invalid_spec；别的接口沿用 invalid_request，
+        # 否则前端看到「invalid_spec」会以为是查数参数写错了。
+        code = "invalid_spec" if request.url.path.rstrip("/").endswith(("/query", "/query/nl")) else "invalid_request"
+        return JSONResponse(status_code=400, content={"error": code, "detail": errors})
 
     app.include_router(router, prefix="/api")
     app.include_router(auth_router, prefix="/api")
@@ -119,6 +191,7 @@ def create_app() -> FastAPI:
     app.include_router(creative_router, prefix="/api")
     app.include_router(ingest_router, prefix="/api")
     app.include_router(promo_router, prefix="/api")
+    app.include_router(studio_router, prefix="/api")
 
     dist = BASE_DIR / "web" / "dist"
     if dist.exists():

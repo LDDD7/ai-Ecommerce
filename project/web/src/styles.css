@@ -1,39 +1,41 @@
 /* ==========================================================================
-   店诊 StoreDoctor —— 视觉系统
-   参考 Apple 的工作台观感：浅灰底 + 白卡片 + 大字号数字 + 克制的强调色，
-   导航/输入条用「液态玻璃」式的半透明材质（backdrop-filter），内容层保持清晰。
+   店诊 StoreDoctor —— 视觉系统「门诊台账」
+   冷纸底 + 32px 浅格 + 墨色正文；朱砂只用来盖章与标风险。
+   左侧导轨是工作流的主轴（体检 → 诊断 → 问诊 → 查数 → 执行 → 链路），
+   内容区是一张台账：双线页眉、1px 分隔、等宽数字。
    规则：不用 emoji 当图标；正文对比度 ≥4.5:1；焦点可见；尊重 reduced-motion。
    ========================================================================== */
 
 :root {
-  /* 颜色 */
-  --bg: #f5f5f7;
-  --surface: #ffffff;
-  --surface-2: #fbfbfd;
-  --ink: #1d1d1f;
-  --ink-2: #6e6e73;
-  --ink-3: #86868b;
-  --line: rgba(0, 0, 0, 0.08);
-  --line-strong: rgba(0, 0, 0, 0.14);
-  --blue: #0071e3;
-  --blue-ink: #0066cc;
-  --green: #0f7b3f;
-  --red: #d70015;
-  --amber: #9a5b00;
+  /* 颜色：冷纸 + 墨 + 朱砂。朱砂只给「诊断章」和风险用，不当装饰色。 */
+  --bg: #eceff1;
+  --surface: #fbfbf9;
+  --surface-2: #f1f4f3;
+  --ink: #12171b;
+  --ink-2: #4a555d;
+  --ink-3: #78848c;
+  --line: rgba(18, 23, 27, 0.14);
+  --line-strong: rgba(18, 23, 27, 0.32);
+  --blue: #1d4f74;
+  --blue-ink: #17405f;
+  --green: #1b6b4c;
+  --red: #a8322a;
+  --amber: #8a5a12;
   --moss: #2f6b4f;
-  --seal: #b23a2e;
+  --seal: #a8322a;
 
-  /* 形状与阴影 */
-  --r-lg: 20px;
-  --r-md: 14px;
-  --r-pill: 980px;
-  --shadow-1: 0 1px 1px rgba(0, 0, 0, 0.03), 0 6px 20px rgba(0, 0, 0, 0.05);
-  --shadow-2: 0 2px 6px rgba(0, 0, 0, 0.05), 0 18px 44px rgba(0, 0, 0, 0.09);
+  /* 形状：台账只有直角与 1px 线，没有卡片投影 */
+  --r-lg: 2px;
+  --r-md: 2px;
+  --r-pill: 2px;
+  --shadow-1: none;
+  --shadow-2: 0 18px 48px rgba(18, 23, 27, 0.16);
 
-  /* 字号 */
-  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC",
-    "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
-  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  /* 字体：正文无衬线、数字等宽、印章用宋体立骨 */
+  --font: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei",
+    "Helvetica Neue", Arial, sans-serif;
+  --serif: "Source Han Serif SC", "Noto Serif SC", "Songti SC", "SimSun", serif;
+  --mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
 
   /* 动效 */
   --ease: cubic-bezier(0.32, 0.72, 0, 1);
@@ -42,6 +44,7 @@
 
   color-scheme: light;
 }
+
 
 * {
   box-sizing: border-box;
@@ -54,7 +57,12 @@ html {
 body {
   margin: 0;
   min-height: 100vh;
-  background: var(--bg);
+  background-color: var(--bg);
+  /* 32px 的浅格：像台账纸，也帮眼睛对齐表格 */
+  background-image:
+    linear-gradient(to right, rgba(18, 23, 27, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(18, 23, 27, 0.04) 1px, transparent 1px);
+  background-size: 32px 32px;
   color: var(--ink);
   font-family: var(--font);
   font-size: 15px;
@@ -96,184 +104,383 @@ button {
 
 /* ------------------------------- 骨架 ------------------------------- */
 
+.app {
+  display: grid;
+  grid-template-columns: 236px minmax(0, 1fr);
+  min-height: 100vh;
+  transition: grid-template-columns 220ms var(--ease);
+}
+
+/* 收起态：只剩序号列，鼠标悬停靠 title 提示全名 */
+.app--rail-closed {
+  grid-template-columns: 60px minmax(0, 1fr);
+}
+
+.app--rail-closed .rail {
+  padding: 18px 8px 14px;
+}
+
+.app--rail-closed .rail__brand {
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.app--rail-closed .rail__name,
+.app--rail-closed .rail__caption,
+.app--rail-closed .rail__label,
+.app--rail-closed .rail__asof {
+  display: none;
+}
+
+/* 收起时账号只剩两个小按钮，但退出仍然摸得到 */
+.app--rail-closed .rail__foot {
+  gap: 6px;
+  padding-top: 10px;
+}
+
+.app--rail-closed .rail__user {
+  justify-content: center;
+  gap: 4px;
+}
+
+.app--rail-closed .rail__user b,
+.app--rail-closed .rail__role {
+  display: none;
+}
+
+.app--rail-closed .rail__action {
+  font-size: 10.5px;
+}
+
+.app--rail-closed .rail__nav {
+  margin-top: 10px;
+  align-items: stretch;
+}
+
+.app--rail-closed .rail button {
+  justify-content: center;
+  padding: 0;
+}
+
+.app--rail-closed .rail__idx {
+  font-size: 11px;
+}
+
 .sheet {
-  max-width: 1120px;
+  max-width: 1180px;
+  width: 100%;
   margin: 0 auto;
-  padding: 0 24px 96px;
+  padding: 0 44px 96px;
 }
 
 .sheet__head {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 24px;
-  padding: 56px 0 28px;
+  gap: 32px;
+  padding: 52px 0 22px;
+  border-bottom: 3px double var(--line-strong);
+  margin-bottom: 26px;
 }
 
 .eyebrow {
-  margin: 0 0 10px;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.12em;
+  margin: 0 0 12px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.2em;
   text-transform: uppercase;
   color: var(--ink-3);
 }
 
 .sheet__head h1 {
   margin: 0;
-  font-size: clamp(32px, 4.4vw, 46px);
-  line-height: 1.05;
+  font-size: clamp(30px, 3.6vw, 42px);
+  line-height: 1.04;
   font-weight: 600;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.015em;
 }
 
 .sub {
   margin: 12px 0 0;
-  max-width: 62ch;
+  max-width: 68ch;
   color: var(--ink-2);
   font-size: 14px;
 }
 
-/* 健康分徽章：细环 + 大数字，像表盘不像印章 */
-.seal {
-  --ring: var(--red);
-  flex: 0 0 auto;
-  width: 92px;
-  height: 92px;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  background:
-    radial-gradient(circle at 50% 50%, var(--surface) 62%, transparent 63%),
-    conic-gradient(var(--ring) 0 68%, rgba(0, 0, 0, 0.07) 68% 100%);
-  font-size: 30px;
+/* 页眉右下角的一行账目：等宽数字，像报表的「本期」栏 */
+.docket b {
   font-weight: 600;
-  letter-spacing: -0.02em;
   color: var(--ink);
-  box-shadow: var(--shadow-1);
 }
 
-.seal--ok {
-  --ring: var(--green);
+.docket {
+  margin: 10px 0 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-3);
+  letter-spacing: 0.02em;
 }
 
-.seal--warn {
-  --ring: var(--seal);
-}
+/* ------------------------------- 左侧导轨 ------------------------------- */
 
-/* ------------------------------- 导航 ------------------------------- */
-
-.tabs {
+.rail {
   position: sticky;
   top: 0;
-  z-index: 20;
+  align-self: start;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  padding: 22px 16px 18px;
+  border-right: 1px solid var(--line-strong);
+  background: var(--surface-2);
+}
+
+.rail__brand {
   display: flex;
   align-items: center;
-  gap: 4px;
-  margin: 0 0 28px;
-  padding: 6px;
-  border-radius: var(--r-pill);
-  /* 兜底：不支持 backdrop-filter 时用不透明白底，保证正文对比度不塌 */
-  background: var(--surface);
-  border: 1px solid rgba(255, 255, 255, 0.6);
-  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.04), 0 10px 30px rgba(0, 0, 0, 0.06);
+  gap: 10px;
+  padding: 0 4px 16px;
+  border-bottom: 1px solid var(--line);
 }
 
-@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
-  .tabs {
-    /* 液态玻璃只在支持材质的浏览器里开，且底色调高到 0.82 以维持 4.5:1 */
-    background: rgba(255, 255, 255, 0.82);
-    backdrop-filter: saturate(180%) blur(20px);
-    -webkit-backdrop-filter: saturate(180%) blur(20px);
-  }
+.rail__mark {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border: 1.5px solid var(--seal);
+  color: var(--seal);
+  font-family: var(--serif);
+  font-size: 18px;
+  font-weight: 700;
+  transform: rotate(-2deg);
 }
 
-.tabs button {
-  min-height: 36px;
-  padding: 0 16px;
+.rail__toggle {
+  margin-left: auto;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 13px;
+  line-height: 1;
+  border-radius: 2px;
+}
+
+.rail__toggle:hover {
+  color: var(--ink);
+  border-color: var(--line-strong);
+}
+
+.app--rail-closed .rail__toggle {
+  margin-left: 0;
+}
+
+.rail__label {
+  min-inline-size: 0;
+}
+
+.rail__name {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 1.1;
+}
+
+.rail__name em {
+  font-style: normal;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 400;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.rail__nav {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 14px;
+  flex: 1 1 auto;
+  overflow-y: auto;
+}
+
+.rail__caption {
+  margin: 16px 4px 6px;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.rail button {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  min-height: 33px;
+  padding: 0 8px;
   border: 0;
-  border-radius: var(--r-pill);
+  border-left: 2px solid transparent;
   background: transparent;
   color: var(--ink-2);
   font-size: 13.5px;
-  font-weight: 500;
-  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
-    box-shadow var(--t-fast) var(--ease);
+  text-align: left;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
 }
 
-.tabs button:hover:not(:disabled) {
+.rail button:hover:not(:disabled) {
   color: var(--ink);
-  background: rgba(0, 0, 0, 0.04);
+  background: rgba(18, 23, 27, 0.05);
 }
 
-.tabs button.on {
+.rail button.on {
+  border-left-color: var(--seal);
   background: var(--surface);
   color: var(--ink);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), 0 4px 12px rgba(0, 0, 0, 0.06);
+  font-weight: 600;
 }
 
-.tabs button:disabled {
-  color: rgba(0, 0, 0, 0.28);
+.rail button:disabled {
+  color: var(--ink-3);
   cursor: not-allowed;
 }
 
-.tabs__meta {
-  margin-left: auto;
-  padding-right: 14px;
-  min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.rail__idx {
+  font-family: var(--mono);
+  font-size: 10px;
   color: var(--ink-3);
-  font-size: 12.5px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  letter-spacing: 0.04em;
 }
 
-/* 右侧用户胶囊：换账号要顺手，但不能抢导航的注意力 */
-.tabs__user {
-  display: inline-flex;
+.rail button.on .rail__idx {
+  color: var(--seal);
+}
+
+.rail__foot {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.rail__asof {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  color: var(--ink-3);
+}
+
+.rail__user {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding-left: 12px;
-  margin-left: 2px;
-  border-left: 1px solid var(--line);
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--ink-2);
-  white-space: nowrap;
 }
 
-.tabs__user b {
-  font-weight: 500;
+.rail__user b {
+  font-weight: 600;
   color: var(--ink);
 }
 
-.tabs__role {
-  padding: 1px 7px;
-  border-radius: var(--r-pill);
-  background: rgba(0, 113, 227, 0.09);
-  color: var(--blue-ink);
-  font-size: 11.5px;
+.rail__role {
+  padding: 0 5px;
+  border: 1px solid var(--line-strong);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  color: var(--ink-2);
 }
 
-.tabs__logout {
-  min-height: 28px;
-  padding: 0 10px;
+.rail__action {
+  padding: 0;
   border: 0;
-  border-radius: var(--r-pill);
   background: transparent;
   color: var(--ink-3);
   font-size: 12px;
-  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
-.tabs__logout:hover {
-  color: var(--red);
-  background: rgba(215, 0, 21, 0.06);
+.rail__action:hover {
+  color: var(--ink);
 }
 
-.tabs__logout:focus-visible {
-  outline: 2px solid var(--blue);
-  outline-offset: 1px;
+@media (max-width: 940px) {
+  .app,
+  .app--rail-closed {
+    grid-template-columns: 1fr;
+  }
+
+  .app--rail-closed .rail__name,
+  .app--rail-closed .rail__caption,
+  .app--rail-closed .rail__label,
+  .app--rail-closed .rail__asof,
+  .app--rail-closed .rail__user b,
+  .app--rail-closed .rail__role {
+    display: revert;
+  }
+
+  .app--rail-closed .rail button {
+    justify-content: flex-start;
+    padding: 0 8px;
+  }
+
+  .rail__toggle {
+    display: none;
+  }
+
+  .rail {
+    position: static;
+    height: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--line-strong);
+  }
+
+  .rail__nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 2px;
+    overflow: visible;
+  }
+
+  .rail__caption {
+    width: 100%;
+    margin-top: 10px;
+  }
+
+  .rail button {
+    border-left: 0;
+    border-bottom: 2px solid transparent;
+  }
+
+  .rail button.on {
+    border-bottom-color: var(--seal);
+  }
+
+  .sheet {
+    padding: 0 20px 72px;
+  }
+
+  .sheet__head {
+    flex-direction: column-reverse;
+    align-items: flex-start;
+    gap: 20px;
+  }
 }
 
 /* ------------------------------- 面板 ------------------------------- */
@@ -282,8 +489,8 @@ button {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--r-lg);
-  padding: 26px 28px;
-  margin-bottom: 18px;
+  padding: 22px 24px;
+  margin-bottom: 14px;
   box-shadow: var(--shadow-1);
 }
 
@@ -1278,19 +1485,12 @@ button {
   align-items: flex-end;
   gap: 10px;
   padding: 8px;
-  border-radius: var(--r-pill);
+  border-radius: var(--r-md);
   background: var(--surface);
-  border: 1px solid rgba(255, 255, 255, 0.7);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06), 0 18px 44px rgba(0, 0, 0, 0.1);
+  border: 1px solid var(--line-strong);
 }
 
-@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
-  .chat__form {
-    background: rgba(255, 255, 255, 0.86);
-    backdrop-filter: saturate(180%) blur(20px);
-    -webkit-backdrop-filter: saturate(180%) blur(20px);
-  }
-}
+/* 输入条也用纸色，不做玻璃：台账里没有半透明材质 */
 
 .chat__form textarea {
   flex: 1;
@@ -1320,14 +1520,14 @@ button {
   display: grid;
   place-items: center;
   border: 0;
-  border-radius: 50%;
-  background: var(--blue);
-  color: #fff;
+  border-radius: 2px;
+  background: var(--ink);
+  color: var(--surface);
   transition: background var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
 }
 
 .chat__form button[type="submit"]:hover:not(:disabled) {
-  background: var(--blue-ink);
+  background: var(--seal);
 }
 
 .chat__form button[type="submit"]:active:not(:disabled) {
@@ -1357,23 +1557,8 @@ button {
     align-items: flex-start;
     padding: 36px 0 22px;
   }
-  .seal {
-    width: 74px;
-    height: 74px;
-    font-size: 24px;
-  }
   .panel {
     padding: 20px;
-  }
-  .tabs {
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-  .tabs::-webkit-scrollbar {
-    display: none;
-  }
-  .tabs__meta {
-    display: none;
   }
   .card-row,
   .dcard__head {
@@ -1404,4 +1589,80 @@ button {
   line-height: 1.6;
   color: var(--ink-2);
   font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------- 台账细节 ------------------------------- */
+
+/* 数字一律等宽：金额、百分比、z 值、分数。台账里数字要对得齐。 */
+.kpi__value,
+.card-row__impact,
+.dcard__impact,
+.bars__value,
+.money,
+.hero__figure {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+.panel h2,
+.section h2 {
+  letter-spacing: -0.01em;
+}
+
+/* 栏目名：一条朱砂短竖线开场，像台账上的分类标记 */
+.panel > h2,
+.section > h2 {
+  position: relative;
+  padding-left: 14px;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--ink);
+}
+
+.panel > h2::before,
+.section > h2::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0.34em;
+  width: 3px;
+  height: 0.92em;
+  background: var(--seal);
+}
+
+/* 表格：去掉斑马纹，改 1px 细线，表头等宽小字 */
+table {
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+thead th {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  border-bottom: 1px solid var(--line-strong);
+}
+
+tbody td,
+tbody th {
+  border-bottom: 1px solid var(--line);
+}
+
+/* 输入控件：方角、1px 线、聚焦时用朱砂 */
+input,
+select,
+textarea {
+  border-radius: 2px;
+}
+
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--seal);
+  outline-offset: 0;
 }

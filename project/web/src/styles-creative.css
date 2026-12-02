@@ -18,12 +18,6 @@
 }
 
 /* 模糊只在支持的浏览器里开，避免不支持时出现半透明糊字 */
-@supports (backdrop-filter: blur(2px)) or (-webkit-backdrop-filter: blur(2px)) {
-  .cr-overlay {
-    backdrop-filter: blur(3px);
-    -webkit-backdrop-filter: blur(3px);
-  }
-}
 
 /* 面板打开时锁住背景滚动（:has 不支持时自然退化） */
 @supports selector(:has(*)) {
@@ -113,7 +107,7 @@
   align-items: center;
   gap: 5px;
   padding: 1px 8px;
-  border-radius: 999px;
+  border-radius: var(--r-md);
   background: rgba(0, 0, 0, 0.05);
   color: var(--ink-2, #6e6e73);
   font-size: 11.5px;
@@ -148,7 +142,7 @@
   min-height: 30px;
   padding: 0 11px;
   border: 1px solid var(--line, rgba(0, 0, 0, 0.08));
-  border-radius: 999px;
+  border-radius: var(--r-md);
   background: var(--surface-2, #fbfbfd);
   color: var(--ink-2, #6e6e73);
   font: inherit;
@@ -249,7 +243,7 @@
   display: block;
   width: 100%;
   aspect-ratio: 1 / 1;
-  border-radius: 12px;
+  border-radius: var(--r-md);
   background: #f0f0f2;
   object-fit: contain;
 }
@@ -339,7 +333,7 @@
 .cr-fix__tag {
   flex: 0 0 auto;
   padding: 1px 7px;
-  border-radius: 999px;
+  border-radius: var(--r-md);
   background: rgba(0, 0, 0, 0.08);
   color: var(--ink-3, #86868b);
   font-size: 11px;
@@ -498,7 +492,7 @@
 .cr-compliance__blockers {
   margin: 10px 0 0;
   padding: 10px 12px;
-  border-radius: 10px;
+  border-radius: var(--r-md);
   background: rgba(215, 0, 21, 0.07);
   color: var(--red, #d70015);
   font-size: 12.5px;
@@ -564,7 +558,7 @@
   min-height: 34px;
   padding: 0 16px;
   border: 1px solid var(--line-strong, rgba(0, 0, 0, 0.14));
-  border-radius: 999px;
+  border-radius: var(--r-md);
   background: var(--surface, #ffffff);
   color: var(--ink, #1d1d1f);
   font: inherit;
@@ -690,7 +684,7 @@
 .cr-close:focus-visible {
   outline: 2px solid var(--blue, #0071e3);
   outline-offset: 2px;
-  border-radius: 999px;
+  border-radius: var(--r-md);
 }
 
 /* ---------------------------------- 响应式 --------------------------------- */
@@ -784,7 +778,7 @@
   padding: 7px 12px;
   min-height: 40px;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: var(--r-md);
   background: var(--surface);
   color: var(--ink);
   font: inherit;

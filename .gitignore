@@ -14,6 +14,7 @@ __pycache__/
 **/data/*.db-*
 **/data/images/
 **/data/creative/
+**/data/studio/
 **/data/store_tiny.db
 .npm-cache/
 **/web/node_modules/
@@ -35,6 +36,9 @@ Thumbs.db
 data_probe/
 a_test.db
 *.log
+
+# 交付用的打包副本（由 .tmp/manifest 生成，不进仓库）
+upload/
 
 # pytest / 并行 subagent 留下的空目录（工作区根有 DeleteSubdirectoriesAndFiles 拒绝项，删不掉就忽略）
 pytest-cache-files-*/

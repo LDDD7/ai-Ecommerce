@@ -132,6 +132,10 @@ class Window:
 class DetectConfig:
     window_days: int = 7
     baseline_days: int = 28
+    # 基线与当前窗口之间留几天空档（默认 0 = 紧贴）。
+    # 持续 20 天以上的下滑会把自己的前段喂进基线窗口，把跌幅摊薄成「正常」；
+    # 长事件补扫时错开 7 天，见 diagnosis 里的「长事件补扫」。
+    gap_days: int = 0
     min_rel: float = 0.15
     z_min: float = 2.0
     min_base_days: int = 14
@@ -488,7 +492,8 @@ def detect(
     as_of_d = as_of if isinstance(as_of, date) else date.fromisoformat(as_of) if as_of else resolve_as_of(db_path)
 
     window = Window(as_of_d - timedelta(days=cfg.window_days - 1), as_of_d)
-    baseline = Window(window.start - timedelta(days=cfg.baseline_days), window.start - timedelta(days=1))
+    base_end = window.start - timedelta(days=1 + max(0, cfg.gap_days))
+    baseline = Window(base_end - timedelta(days=cfg.baseline_days - 1), base_end)
     span = Window(baseline.start, window.end)
 
     # 扫描目标：全店 + 各维度（SKU 先按量收窄）

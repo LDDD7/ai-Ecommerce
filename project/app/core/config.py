@@ -32,6 +32,12 @@ class Settings(BaseSettings):
     # 默认关，因为它会把整体诊断时间推到 7s 以上；需要演示「模型反驳自己」时显式打开。
     critic_llm: bool = False
 
+    # LLM 日预算（按「人 × 天」计次）：调用前先占额度，超额直接抛错、调用方回退规则版。
+    # 默认 50/人/天、800/店/天——够 50 人的店正常问诊，也挡得住脚本刷接口。
+    llm_budget_enabled: bool = True
+    llm_daily_user_calls: int = 50
+    llm_daily_total_calls: int = 800
+
     # 素材诊断（D9）：auto=有 key 就用视觉模型现算，没有就回放合成图的真值；
     # mock=永远回放（评测、离线演示、CI）；vlm=强制现算（key 不可用时降级并标记 degraded）。
     # 单图 ≤1024 tokens（detail=low 会先缩到 512×512），所以一次检查的成本可以忽略。

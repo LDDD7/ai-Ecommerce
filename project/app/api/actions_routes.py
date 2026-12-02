@@ -16,6 +16,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from app.actions import effect as effect_store
 from app.actions import store as action_store
 from app.actions.execute import preview as preview_action
 from app.actions.schema import ACTION_TYPES, ActionError, classify_risk, spec_of, validate_params
@@ -154,14 +155,48 @@ def action_list(
     status: str | None = None,
     type: str | None = None,
     limit: int = 50,
+    offset: int = 0,
 ) -> dict[str, Any]:
-    items = action_store.list_actions(_db(), status=status, type=type, limit=limit)
+    items = action_store.list_actions(_db(), status=status, type=type, limit=limit, offset=offset)
     # 计数不受 limit 截断；status_counts 跟随 type 过滤，total 是全量口径
     counts = action_store.action_counts(_db(), type=type)
     all_counts = action_store.action_counts(_db())
     total = sum(all_counts.values())
     count = counts.get(status, 0) if status else sum(counts.values())
-    return {"items": items, "count": count, "total": total, "status_counts": counts}
+    return {
+        "items": items,
+        "count": count,
+        "total": total,
+        "status_counts": counts,
+        "limit": max(1, min(int(limit), 200)),
+        "offset": max(0, int(offset)),
+        "has_more": max(0, int(offset)) + len(items) < count,
+    }
+
+
+@router.get("/effects")
+def effect_list(limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    # 只返回算过的结论；没算过的动作不在这里编一个「待观察」出来
+    return effect_store.summary(_db(), limit=limit, offset=offset)
+
+
+@router.post("/effects/refresh")
+def effect_refresh(
+    user: auth.User = Depends(require_role("owner")),
+) -> dict[str, Any]:
+    return effect_store.refresh(_db())
+
+
+@router.get("/actions/{action_id}/effect")
+def action_effect(action_id: str, refresh: bool = False) -> dict[str, Any]:
+    if not refresh:
+        hit = effect_store.cached(_db(), action_id)
+        if hit is not None:
+            return hit
+    try:
+        return effect_store.compute(_db(), action_id)
+    except effect_store.EffectError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/actions/{action_id}")

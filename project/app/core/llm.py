@@ -28,6 +28,7 @@ from typing import Any
 import openai
 from openai import OpenAI
 
+from app.core import budget as _budget
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -455,9 +456,25 @@ class LLMClient:
                         cached=True,
                     )
 
+        # 2) 日预算：缓存命中不花额度，真实调用先占一次；超额抛错让调用方回退规则版。
+        actor = _budget.ACTOR.get("system")
+        budget_info: dict | None = None
+        if getattr(settings, "llm_budget_enabled", True):
+            try:
+                budget_info = _budget.reserve(
+                    self._db_path or settings.db_path,
+                    actor,
+                    user_limit=int(getattr(settings, "llm_daily_user_calls", 50)),
+                    total_limit=int(getattr(settings, "llm_daily_total_calls", 800)),
+                )
+            except _budget.BudgetExceeded as exc:
+                raise LLMError(str(exc)) from exc
+            except Exception as exc:  # noqa: BLE001 - 预算表打不开时不能拖垮主链路
+                logger.debug("预算表不可用，本次不限额：%s", exc)
+                budget_info = None
+
         if self._client is None:
             raise LLMError(NO_KEY_MESSAGE)
-
         # 2) 真正调用（带重试）
         kwargs: dict[str, Any] = {
             "model": model,
@@ -532,6 +549,17 @@ class LLMClient:
 
         # 4) 记账 + 回写缓存（只有成功结果才写）
         _record_success(prompt_tokens, completion_tokens)
+        if budget_info is not None:
+            try:
+                _budget.record_tokens(
+                    self._db_path or settings.db_path,
+                    budget_info["actor"],
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    day=budget_info["day"],
+                )
+            except Exception as exc:  # noqa: BLE001 - 记账失败不能拖垮调用
+                logger.debug("记录 LLM token 用量失败（已忽略）：%s", exc)
         if cache_key:
             self._cache_put(cache_key, text, prompt_tokens + completion_tokens)
 

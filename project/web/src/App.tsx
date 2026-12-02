@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 
 import {
   ApiError,
@@ -25,9 +25,11 @@ import Diagnosis from "./views/Diagnosis";
 import { Login } from "./views/Login";
 import Query from "./views/Query";
 import Settings from "./views/Settings";
+import { Studio } from "./views/Studio";
+import { Knowledge } from "./views/Knowledge";
 import { Trace } from "./views/Trace";
 
-type Tab = "dashboard" | "chat" | "diagnosis" | "query" | "actions" | "import" | "trace" | "settings";
+type Tab = "dashboard" | "chat" | "diagnosis" | "query" | "actions" | "import" | "trace" | "studio" | "kb" | "settings";
 type State =
   | { phase: "loading" }
   | { phase: "ready"; health: Health; overview: Overview; diagnose: Diagnose }
@@ -42,6 +44,15 @@ export default function App() {
   const [notice, setNotice] = useState("");
   const [state, setState] = useState<State>({ phase: "loading" });
   const [tab, setTab] = useState<Tab>("dashboard");
+  const [railOpen, setRailOpen] = useState(() => localStorage.getItem("storedoctor.rail") !== "closed");
+
+  const toggleRail = () => {
+    setRailOpen((open) => {
+      const next = !open;
+      localStorage.setItem("storedoctor.rail", next ? "open" : "closed");
+      return next;
+    });
+  };
   const [openAction, setOpenAction] = useState<string | null>(null);
   const [actionsKey, setActionsKey] = useState(0);
   const [traceId, setTraceId] = useState<string | null>(null);
@@ -155,114 +166,107 @@ export default function App() {
   const isOwner = roleRank(user.role) >= 3;
   const canApprove = roleRank(user.role) >= 2;
 
+  const navItems: { tab: Tab; label: string; idx: string; group?: string; ownerOnly?: boolean }[] = [
+    { tab: "dashboard", label: "体检台", idx: "01", group: "经营分析" },
+    { tab: "diagnosis", label: "诊断与证据", idx: "02" },
+    { tab: "chat", label: "问诊", idx: "03" },
+    { tab: "query", label: "查数", idx: "04" },
+    { tab: "actions", label: "执行台", idx: "05" },
+    { tab: "trace", label: "链路", idx: "06" },
+    { tab: "import", label: "数据导入", idx: "07", ownerOnly: true },
+    { tab: "studio", label: "工作台", idx: "08", group: "内容生产" },
+    { tab: "kb", label: "知识库", idx: "09" },
+    { tab: "settings", label: "设置", idx: "10", ownerOnly: true },
+  ];
+
   return (
-    <main className="sheet">
-      <header className="sheet__head">
-        <div>
-          <p className="eyebrow">StoreDoctor · 店诊</p>
-          <h1>店铺经营诊断</h1>
-          <p className="sub">
-            {state.phase === "ready"
-              ? `诊断日 ${state.overview.as_of} · 对比 ${state.overview.window.prev_start}~${state.overview.window.prev_end} · ${state.health.metrics_count} 个指标 · ${
-                  state.health.llm.configured ? "LLM 已配置" : "规则版（未配 key）"
-                } · 健康分 ${state.overview.health.grade} 级`
-              : "正在读取数据…"}
-          </p>
+    <div className={`app${railOpen ? "" : " app--rail-closed"}`}>
+      <aside className="rail">
+        <div className="rail__brand">
+          <span className="rail__mark" aria-hidden="true">
+            诊
+          </span>
+          <span className="rail__name">
+            店诊
+            <em>storedoctor</em>
+          </span>
+          <button
+            type="button"
+            className="rail__toggle"
+            onClick={toggleRail}
+            aria-expanded={railOpen}
+            aria-label={railOpen ? "收起导航" : "展开导航"}
+            title={railOpen ? "收起导航" : "展开导航"}
+          >
+            {railOpen ? "‹" : "›"}
+          </button>
         </div>
-        <div
-          className={`seal ${state.phase === "ready" && state.overview.health.score >= 70 ? "seal--ok" : "seal--warn"}`}
-          aria-label={state.phase === "ready" ? `健康分 ${state.overview.health.score}，${state.overview.health.grade} 级` : "健康分加载中"}
-          title="健康分"
-        >
-          {state.phase === "ready" ? state.overview.health.score : "…"}
+
+        <nav className="rail__nav" aria-label="视图切换">
+          {navItems.map((item) =>
+            item.ownerOnly && !isOwner ? null : (
+              <Fragment key={item.tab}>
+                {item.group ? <p className="rail__caption">{item.group}</p> : null}
+                <button
+                  type="button"
+                  className={tab === item.tab ? "on" : ""}
+                  aria-current={tab === item.tab ? "page" : undefined}
+                  title={railOpen ? undefined : item.label}
+                  onClick={() => setTab(item.tab)}
+                >
+                  <span className="rail__idx" aria-hidden="true">
+                    {item.idx}
+                  </span>
+                  <span className="rail__label">{item.label}</span>
+                </button>
+              </Fragment>
+            ),
+          )}
+        </nav>
+
+        <div className="rail__foot">
+          {state.phase === "ready" ? (
+            <span className="rail__asof">诊断日 {state.overview.as_of}</span>
+          ) : null}
+          <span className="rail__user" title={`${user.display_name}（${user.username}）`}>
+            <b>{user.name}</b>
+            <span className="rail__role">{ROLE_LABEL[user.role] ?? user.role}</span>
+          </span>
+          <span className="rail__user">
+            <button type="button" className="rail__action" onClick={() => setChangingPw(true)}>
+              改密
+            </button>
+            <button type="button" className="rail__action" onClick={() => void doLogout()}>
+              退出
+            </button>
+          </span>
         </div>
-      </header>
+      </aside>
+
+      <main className="sheet">
+        <header className="sheet__head">
+          <div>
+            <p className="eyebrow">StoreDoctor · 店诊</p>
+            <h1>店铺经营诊断</h1>
+            <p className="sub">
+              {state.phase === "ready"
+                ? `对比 ${state.overview.window.prev_start}~${state.overview.window.prev_end} · ${state.health.metrics_count} 个指标 · ${
+                    state.health.llm.configured ? "模型已配置" : "规则版（未配 key）"
+                  }`
+                : "正在读取数据…"}
+            </p>
+            {state.phase === "ready" ? (
+              <p className="docket">
+                健康分 <b>{state.overview.health.score}</b>（{state.overview.health.grade} 级） · 本期成交额{" "}
+                {compactMoney(state.diagnose.gmv.total_cur)} · 已识别影响{" "}
+                <b>{money(state.diagnose.cards.reduce((s, c) => s + Math.abs(c.gmv_impact ?? 0), 0))}</b>
+              </p>
+            ) : null}
+          </div>
+        </header>
 
       {state.phase === "ready" ? (
         <>
-          <nav className="tabs" aria-label="视图切换">
-            <button
-              type="button"
-              className={tab === "dashboard" ? "on" : ""}
-              aria-current={tab === "dashboard" ? "page" : undefined}
-              onClick={() => setTab("dashboard")}
-            >
-              体检台
-            </button>
-            <button
-              type="button"
-              className={tab === "diagnosis" ? "on" : ""}
-              aria-current={tab === "diagnosis" ? "page" : undefined}
-              onClick={() => setTab("diagnosis")}
-            >
-              诊断与证据
-            </button>
-            <button
-              type="button"
-              className={tab === "chat" ? "on" : ""}
-              aria-current={tab === "chat" ? "page" : undefined}
-              onClick={() => setTab("chat")}
-            >
-              问诊
-            </button>
-            <button
-              type="button"
-              className={tab === "query" ? "on" : ""}
-              aria-current={tab === "query" ? "page" : undefined}
-              onClick={() => setTab("query")}
-            >
-              查数
-            </button>
-            <button
-              type="button"
-              className={tab === "actions" ? "on" : ""}
-              aria-current={tab === "actions" ? "page" : undefined}
-              onClick={() => setTab("actions")}
-            >
-              执行
-            </button>
-            {isOwner ? (
-              <button
-                type="button"
-                className={tab === "import" ? "on" : ""}
-                aria-current={tab === "import" ? "page" : undefined}
-                onClick={() => setTab("import")}
-              >
-                数据导入
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className={tab === "trace" ? "on" : ""}
-              aria-current={tab === "trace" ? "page" : undefined}
-              onClick={() => setTab("trace")}
-            >
-              链路
-            </button>
-            {isOwner ? (
-              <button
-                type="button"
-                className={tab === "settings" ? "on" : ""}
-                aria-current={tab === "settings" ? "page" : undefined}
-                onClick={() => setTab("settings")}
-              >
-                设置
-              </button>
-            ) : null}
-            <span className="tabs__meta">
-              成交额 {compactMoney(state.diagnose.gmv.total_cur)} · 影响 {money(state.diagnose.cards.reduce((s, c) => s + Math.abs(c.gmv_impact ?? 0), 0))}
-            </span>
-            <span className="tabs__user" title={`${user.display_name}（${user.username}）`}>
-              <b>{user.name}</b>
-              <span className="tabs__role">{ROLE_LABEL[user.role] ?? user.role}</span>
-              <button type="button" className="tabs__logout" onClick={() => setChangingPw(true)}>
-                改密
-              </button>
-              <button type="button" className="tabs__logout" onClick={() => void doLogout()}>
-                退出
-              </button>
-            </span>
-          </nav>
 
           {tab === "dashboard" ? (
             <Dashboard overview={state.overview} diagnose={state.diagnose} onOpenDiagnosis={() => setTab("diagnosis")} />
@@ -293,6 +297,10 @@ export default function App() {
             </>
           ) : tab === "trace" ? (
             <Trace initialTraceId={traceId} />
+          ) : tab === "studio" ? (
+            <Studio />
+          ) : tab === "kb" ? (
+            <Knowledge />
           ) : tab === "settings" ? (
             <Settings me={user} />
           ) : tab === "import" ? (
@@ -326,6 +334,7 @@ export default function App() {
           </button>
         </section>
       ) : null}
-    </main>
+      </main>
+    </div>
   );
 }

@@ -2,20 +2,26 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import "../styles-import.css";
 import { ApiError } from "../api";
+import { RemotePull } from "./RemotePull";
 import {
   CommitConflict,
   commitIngest,
   getIngestCapabilities,
+  getIngestHealth,
   getIngestRuns,
   getIngestSchema,
+  getTemplates,
   previewIngest,
+  saveTemplate,
   undoIngest,
   type CommitDiff,
   type CommitResult,
   type IngestCapabilities,
+  type IngestHealth,
   type IngestPreview,
   type IngestRun,
   type IngestSchema,
+  type TemplateItem,
 } from "../api-ingest";
 
 const VERDICT_LABEL: Record<string, string> = {
@@ -24,6 +30,88 @@ const VERDICT_LABEL: Record<string, string> = {
   reject: "不通过",
 };
 
+const STATUS_TEXT: Record<string, string> = {
+  ok: "正常",
+  warn: "有缺口",
+  empty: "没有数据",
+};
+
+function HealthBlock({ health }: { health: IngestHealth }) {
+  const ready = health.metrics.ready_count;
+  const total = health.metrics.total;
+  const causes = health.root_causes.filter((item) => item.ready).length;
+  return (
+    <div className="im-health">
+      <div className="im-health__head">
+        <span className="im-health__title">数据体检</span>
+        <span className={`im-health__grade im-health__grade--${health.grade}`}>
+          健康度 <b>{health.score}</b> · {health.grade}
+        </span>
+        <span className="im-health__sum">
+          指标 <b>{ready}</b>/{total}
+        </span>
+        <span className="im-health__sum">
+          根因可用 <b>{causes}</b>/{health.root_causes.length}
+        </span>
+        <span className="im-health__sum">
+          促销日 <b>{health.promo_days}</b> 天
+        </span>
+      </div>
+      <div className="im-health__scroll">
+        <table className="im-health__table">
+          <thead>
+            <tr>
+              <th>数据集</th>
+              <th>行数</th>
+              <th>日期范围</th>
+              <th>断档</th>
+              <th>最后导入</th>
+              <th>状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            {health.datasets.map((item) => (
+              <tr key={item.key} className={item.status === "ok" ? "" : `is-${item.status}`}>
+                <td>
+                  <span className="im-health__name">{item.label}</span>
+                  {item.problems.length > 0 ? (
+                    <span className="im-health__problem" title={item.problems.join("；")}>
+                      {item.problems[0]}
+                      {item.problems.length > 1 ? ` 等 ${item.problems.length} 项` : ""}
+                    </span>
+                  ) : null}
+                </td>
+                <td className="im-health__num">{item.rows > 0 ? item.rows.toLocaleString("zh-CN") : "—"}</td>
+                <td className="im-health__span">
+                  {item.span ? `${item.span.start} ~ ${item.span.end}` : "—"}
+                  {item.span && item.span.days > 0 ? <em>{item.span.days} 天</em> : null}
+                </td>
+                <td className="im-health__num">{item.gap_days > 0 ? `${item.gap_days} 天` : "—"}</td>
+                <td className="im-health__span">
+                  {item.last_run ? item.last_run.at.slice(0, 10) : "从未"}
+                  {item.stale_days !== null ? <em>{item.stale_days} 天前</em> : null}
+                </td>
+                <td>
+                  <span className={`im-health__status im-health__status--${item.status}`}>
+                    {STATUS_TEXT[item.status] ?? item.status}
+                  </span>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {health.notes.length > 0 ? (
+        <ul className="im-health__notes">
+          {health.notes.map((note) => (
+            <li key={note}>{note}</li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
 function VerdictPill({ verdict }: { verdict: string }) {
   return <span className={`im-verdict im-verdict--${verdict}`}>{VERDICT_LABEL[verdict] ?? verdict}</span>;
 }
@@ -31,6 +119,7 @@ function VerdictPill({ verdict }: { verdict: string }) {
 export default function DataImport() {
   const [schema, setSchema] = useState<IngestSchema | null>(null);
   const [caps, setCaps] = useState<IngestCapabilities | null>(null);
+  const [health, setHealth] = useState<IngestHealth | null>(null);
   const [runs, setRuns] = useState<IngestRun[]>([]);
   const [file, setFile] = useState<File | null>(null);
   const [override, setOverride] = useState<string>("");
@@ -42,12 +131,19 @@ export default function DataImport() {
   const [conflict, setConflict] = useState<CommitDiff | null>(null);
   const [undoArm, setUndoArm] = useState<string | null>(null);
   const [undoing, setUndoing] = useState<string | null>(null);
+  const [templates, setTemplates] = useState<TemplateItem[]>([]);
+  const [tplNote, setTplNote] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const refresh = useCallback(async () => {
-    const [nextCaps, nextRuns] = await Promise.all([getIngestCapabilities(), getIngestRuns()]);
+    const [nextCaps, nextRuns, nextHealth] = await Promise.all([
+      getIngestCapabilities(),
+      getIngestRuns(),
+      getIngestHealth(),
+    ]);
     setCaps(nextCaps);
     setRuns(nextRuns.items);
+    setHealth(nextHealth);
   }, []);
 
   useEffect(() => {
@@ -67,10 +163,15 @@ export default function DataImport() {
   );
 
   const runPreview = useCallback(
-    async (nextFile: File, nextOverride: string, nextMapping: Record<string, string> | null) => {
+    async (
+      nextFile: File,
+      nextOverride: string,
+      nextMapping: Record<string, string> | null,
+      templateId: string | null = null,
+    ) => {
       setBusy(true);
       setError(null);
-      const result = await previewIngest(nextFile, nextOverride || null, nextMapping);
+      const result = await previewIngest(nextFile, nextOverride || null, nextMapping, templateId);
       setBusy(false);
       if (!result.ok) {
         setPreview(null);
@@ -79,6 +180,7 @@ export default function DataImport() {
       }
       setPreview(result.data);
       setMapping(result.data.mapping);
+      setTplNote(result.data.template_used ? `已套用「${result.data.template_used.name}」` : null);
     },
     [],
   );
@@ -100,10 +202,58 @@ export default function DataImport() {
       if (column) next[field] = column;
       else delete next[field];
       setMapping(next);
+      setTplNote(null);
       void runPreview(file, preview?.dataset ?? override, next);
     },
     [file, mapping, override, preview, runPreview],
   );
+
+  // 换数据类型时把「这个数据集存过的映射」拉出来，商家的第二次导入就能一键套用。
+  useEffect(() => {
+    const name = dataset?.name;
+    if (!name) {
+      setTemplates([]);
+      return;
+    }
+    void (async () => {
+      try {
+        const result = await getTemplates(name);
+        setTemplates(result.items);
+      } catch {
+        setTemplates([]);
+      }
+    })();
+  }, [dataset?.name]);
+
+  const onPickTemplate = useCallback(
+    (templateId: string) => {
+      if (!file) return;
+      void runPreview(file, preview?.dataset ?? override, null, templateId);
+    },
+    [file, override, preview, runPreview],
+  );
+
+  const onSaveMapping = useCallback(async () => {
+    if (!preview || !dataset) return;
+    const name = window.prompt(
+      "给这份映射起个名字（下次同样的导出文件可以直接套用）",
+      `${dataset.label}导出`,
+    );
+    if (!name || !name.trim()) return;
+    try {
+      const saved = await saveTemplate({
+        name: name.trim(),
+        dataset: dataset.name,
+        mapping,
+        headers: preview.headers,
+      });
+      setTplNote(saved.created ? `已保存「${saved.name}」` : `已更新「${saved.name}」`);
+      const result = await getTemplates(dataset.name);
+      setTemplates(result.items);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : String(err));
+    }
+  }, [dataset, mapping, preview]);
 
   const submit = useCallback(
     async (confirmChanges = false) => {
@@ -172,6 +322,8 @@ export default function DataImport() {
         把平台或 ERP 导出的文件拖进来：系统先认字段、给出质量报告，确认无误后才写库。同一份文件重复导入是更新，不会把成交额翻倍。
       </p>
 
+      {health ? <HealthBlock health={health} /> : null}
+
       {caps ? (
         <div className="im-cap">
           <span className="im-cap__title">当前数据</span>
@@ -234,6 +386,40 @@ export default function DataImport() {
             </span>
             <span className="im-meta__file">{preview.filename}</span>
             {busy ? <span className="im-meta__busy">识别中…</span> : null}
+          </div>
+        ) : null}
+
+        {dataset ? (
+          <div className="im-tpl">
+            <span className="im-tpl__label">已保存映射</span>
+            {templates.length === 0 ? (
+              <span className="im-tpl__empty">
+                还没有——调好下面的对应关系后可以存一份，下次同平台的导出文件直接套用
+              </span>
+            ) : (
+              templates.map((item) => (
+                <button
+                  key={item.template_id}
+                  type="button"
+                  className={`im-tpl__chip ${
+                    preview?.template_used?.template_id === item.template_id ? "is-on" : ""
+                  }`}
+                  onClick={() => onPickTemplate(item.template_id)}
+                  disabled={!file}
+                  title={`${item.headers.length} 列 · 更新于 ${item.updated_at.slice(0, 10)}${
+                    file ? "" : "（先选文件再套用）"
+                  }`}
+                >
+                  {item.name}
+                </button>
+              ))
+            )}
+            {preview ? (
+              <button type="button" className="im-btn im-btn--ghost im-btn--tiny" onClick={() => void onSaveMapping()}>
+                保存这份映射
+              </button>
+            ) : null}
+            {tplNote ? <span className="im-tpl__note">{tplNote}</span> : null}
           </div>
         ) : null}
 
@@ -394,6 +580,8 @@ export default function DataImport() {
           {done.undoable ? "（可撤销）" : ""}
         </p>
       ) : null}
+
+      <RemotePull />
 
       <div className="im-card">
         <div className="im-card__head">

@@ -61,6 +61,8 @@ export default function Approval({ onOpen, refreshKey }: ApprovalProps): JSX.Ele
   const [statusFilter, setStatusFilter] = useState("");
   const [typeFilter, setTypeFilter] = useState("");
   const [types, setTypes] = useState<ActionTypeSpec[]>([]);
+  // 分页：默认 50 条一页，点「加载更多」把下一页接在后面
+  const [loadingMore, setLoadingMore] = useState(false);
   // 请求序号：筛选切换很快时，只接受最后一次请求的回包
   const seqRef = useRef(0);
 
@@ -78,6 +80,26 @@ export default function Approval({ onOpen, refreshKey }: ApprovalProps): JSX.Ele
     }
     // refreshKey 只作为「重新拉一次」的触发信号，不参与请求参数
   }, [statusFilter, typeFilter, refreshKey]);
+
+  const loadMore = useCallback(async () => {
+    if (!list?.has_more || loadingMore) return;
+    const seq = seqRef.current;
+    setLoadingMore(true);
+    try {
+      const next = await listActions({
+        status: statusFilter || undefined,
+        type: typeFilter || undefined,
+        offset: list.offset + list.items.length,
+      });
+      if (seq === seqRef.current) {
+        setList({ ...next, items: [...list.items, ...next.items], offset: list.offset });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [list, loadingMore, statusFilter, typeFilter]);
 
   useEffect(() => {
     void load();
@@ -158,11 +180,25 @@ export default function Approval({ onOpen, refreshKey }: ApprovalProps): JSX.Ele
       ) : !list || list.items.length === 0 ? (
         <div className="ax-empty">还没有动作。先在「问诊」里问一句，Agent 会起草待审批动作。</div>
       ) : (
-        <ul className="ax-list">
-          {list.items.map((action) => (
-            <Row key={action.action_id} action={action} onOpen={onOpen} />
-          ))}
-        </ul>
+        <>
+          <ul className="ax-list">
+            {list.items.map((action) => (
+              <Row key={action.action_id} action={action} onOpen={onOpen} />
+            ))}
+          </ul>
+          <div className="ax-more">
+            <span className="ax-more__count">
+              已显示 {list.items.length} / {list.count} 条
+            </span>
+            {list.has_more ? (
+              <button type="button" className="ax-more__btn" disabled={loadingMore} onClick={() => void loadMore()}>
+                {loadingMore ? "加载中…" : "加载更多"}
+              </button>
+            ) : (
+              <span className="ax-more__done">已全部加载</span>
+            )}
+          </div>
+        </>
       )}
     </section>
   );

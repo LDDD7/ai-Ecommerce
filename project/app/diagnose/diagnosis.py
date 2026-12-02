@@ -16,14 +16,20 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from app.diagnose.anomaly import AnomalyPoint, DetectionResult, detect
+from app.diagnose.anomaly import AnomalyPoint, DetectConfig, DetectionResult, detect
 from app.core.config import get_settings
 from app.diagnose.contribution import ContributionResult, contribution
 from app.diagnose.critic import apply_verdicts, critique
 from app.diagnose.decompose import Decomposition, describe as describe_decomposition, gmv_decompose
 from app.diagnose.evidence import Evidence, complete_only, fmt_num, is_complete
 from app.diagnose.funnel import Funnel, describe as describe_funnel, funnel
+from app.diagnose.guard import apply as guard_apply
+from app.diagnose.guard import publish_floor as guard_publish_floor
+from app.diagnose.guard import record_seen as guard_record_seen
+from app.diagnose.guard import reclassify as guard_reclassify
+from app.diagnose.guard import title_of as guard_title
 from app.diagnose.hypothesis import Candidate, competitor_gap, rank, refund_split
+from app.diagnose import feedback as feedback_store
 from app.diagnose.recheck import recheck_many
 from app.diagnose.replan import (
     ACTION_DEMOTE,
@@ -512,6 +518,31 @@ def build_diagnosis(
     prev = (prev_end - timedelta(days=span - 1), prev_end)
 
     bad_points = [p for p in result.points if is_bad(p)]
+    # 长事件补扫：持续 20 天以上的下滑会把自己的前段喂进基线窗口，紧贴式基线
+    # 把它摊薄成「没有异常」（7 月 20 个 SKU 曝光 -39% 就是这么漏掉的）。
+    # 主扫描本来就没查出东西时才补扫一次（错开 7 天的基线），代价可控，
+    # 也保证演示日这种「已有卡片」的场景结果不变。
+    if len(bad_points) < 3:
+        try:
+            long_result = detect(db_path, as_of=as_of_d, config=DetectConfig(gap_days=7))
+        except Exception:  # noqa: BLE001 - 补扫失败不能影响主诊断
+            long_result = None
+        if long_result is not None:
+            seen = {(p.metric, p.dimension, p.dim_value) for p in result.points}
+            added = [
+                p
+                for p in long_result.points
+                if is_bad(p) and (p.metric, p.dimension, p.dim_value) not in seen
+            ]
+            if added:
+                result.points = sorted(
+                    result.points + added, key=lambda p: -p.score
+                )
+                result.meta["supplemental"] = {
+                    "reason": "长事件补扫（基线错开 7 天）",
+                    "added": len(added),
+                }
+                bad_points = [p for p in result.points if is_bad(p)]
     groups = _group_points(bad_points)
     ordered = sorted(
         groups.values(),
@@ -540,6 +571,32 @@ def build_diagnosis(
         cards.append(card)
 
     cards.sort(key=lambda c: -(abs(c.gmv_impact or 0.0)))
+
+    # 硬门槛放在 Critic 之前：先剔除「外部事实根本不支持」的卡——没有促销日的
+    # R7、评价太少的 R6、点击率跌幅不弱于曝光跌幅的 R8。Critic 的「同根因已有
+    # 一张卡」是按展示顺序判断的，先过门槛才不会让被拦下的卡占名额。
+    # 分流在门槛之前：R2/R8 的判断依据（曝光 vs 点击率）本来就在卡里，
+    # 7 月那次曝光 -39% 却全判 R2，就是把素材结论套在了流量事件上。
+    gate_dicts, reclassified = guard_reclassify([c.as_dict() for c in cards])
+    if reclassified:
+        by_id = {c.card_id: c for c in cards}
+        for change in reclassified:
+            obj = by_id.get(change["card_id"])
+            if obj is None:
+                continue
+            obj.code = change["to"]
+            obj.title = guard_title(change["to"])
+            obj.caveats.append(
+                f"分流：曝光 {change['impressions']:.0%} / 点击率 {change['ctr']:.0%}，"
+                f"按流量型归为「{obj.title}」"
+            )
+    gate_kept, gate_dropped, guard_meta = guard_apply(gate_dicts, db_path=db_path, as_of=as_of_d)
+    guard_meta["reclassified"] = reclassified
+    if gate_dropped:
+        dropped.extend(gate_dropped)
+    if len(gate_kept) != len(cards):
+        alive = {c["card_id"] for c in gate_kept}
+        cards = [c for c in cards if c.card_id in alive]
 
     # Critic 放在排序之后：顺序即优先级，后面的卡会被前面的卡当作「已有更好的解释」。
     # 它只做减法（降置信度 / 驳回），不新增结论，所以不会污染 evidence 链。
@@ -602,29 +659,68 @@ def build_diagnosis(
 
     fn: Funnel = funnel(db_path, cur, prev)
 
+    # 最终出卡门槛：按「展示给用户的置信度」再拦一道。
+    # 放在 Critic/复审之后，因为这两步会改置信度——门槛必须对最终数字生效，
+    # 否则回测口径和线上口径对不上（同一张卡在 guard 阶段 0.62、Critic 之后 0.41）。
+    floor_dropped: list[dict[str, Any]] = []
+    floored: list[dict[str, Any]] = []
+    for card in kept:
+        floor = guard_publish_floor(card.get("code") or "")
+        confidence = float(card.get("confidence") or 0)
+        if confidence < floor:
+            scope = card.get("scope") or {}
+            floor_dropped.append(
+                {
+                    "dim": scope.get("dim"),
+                    "value": str(scope.get("dim_value")),
+                    "code": card.get("code"),
+                    "reason": f"置信度 {confidence:.2f} 低于出卡门槛 {floor:.2f}",
+                }
+            )
+            continue
+        floored.append(card)
+    if floor_dropped:
+        dropped.extend(floor_dropped)
+        guard_meta["below_floor"] = len(floor_dropped)
+        kept = floored
+
+    # 记下今天展示出去的卡：给后续「这张卡是新的还是老问题」的标签用。
+    try:
+        guard_record_seen(db_path, as_of_d, kept)
+    except Exception:  # noqa: BLE001 - 记录失败不影响出卡
+        pass
+
     # 兜底：审查/复审把卡全撤了，但确实有候选——留一张「最可疑」的存疑卡，
     # 而不是返回空白。空手而归在演示里等于「系统坏了」，而一张标了证据不足的
     # 卡至少给人一个追问的入口（precision 上它本来也算 miss，不会虚高）。
+    #
+    # 但兜底不能绕过出卡门槛：回测里 42 张 conf<0.30 的兜底卡占了 21% 卡量、
+    # 30% 误判量，是全库最便宜的清理点。这里要求「最可疑的那张」本身也得够门槛，
+    # 够不上就诚实地返回空列表（"今天没有值得报的问题"也是一种结论）。
     kept_weakest = False
     if not kept and card_dicts:
         best = max(card_dicts, key=lambda c: float(c.get("confidence") or 0.0))
-        critic_block = dict(best.get("critic") or {})
-        critic_block.update(
-            {
-                "verdict": "weaken",
-                "confidence_before": critic_block.get("confidence_before", best.get("confidence")),
-                "confidence_after": round(float(best.get("confidence") or 0.32), 4),
-                "kept_as_weakest": True,
-            }
-        )
-        best["critic"] = critic_block
-        best["confidence"] = critic_block["confidence_after"]
-        best.setdefault("caveats", [])
-        note = "反方审查未通过，但这是本期最可疑的一处，证据不足仅供参考"
-        if note not in best["caveats"]:
-            best["caveats"].append(note)
-        kept = [best]
-        kept_weakest = True
+        best_floor = guard_publish_floor(best.get("code") or "")
+        if float(best.get("confidence") or 0.0) >= best_floor:
+            critic_block = dict(best.get("critic") or {})
+            critic_block.update(
+                {
+                    "verdict": "weaken",
+                    "confidence_before": critic_block.get(
+                        "confidence_before", best.get("confidence")
+                    ),
+                    "confidence_after": round(float(best.get("confidence") or 0.32), 4),
+                    "kept_as_weakest": True,
+                }
+            )
+            best["critic"] = critic_block
+            best["confidence"] = critic_block["confidence_after"]
+            best.setdefault("caveats", [])
+            note = "反方审查未通过，但这是本期最可疑的一处，证据不足仅供参考"
+            if note not in best["caveats"]:
+                best["caveats"].append(note)
+            kept = [best]
+            kept_weakest = True
 
     # 素材诊断（D9）：只给 R2/R4 的 SKU 卡补「图里看到什么」，其它根因不硬蹭。
     material_meta: dict[str, Any] = {"requested": with_material, "attached": 0}
@@ -642,6 +738,10 @@ def build_diagnosis(
                 line = "素材：主图各项属性正常，根因可能不在素材上"
             if line not in card["caveats"]:
                 card["caveats"].append(line)
+
+    # 给每张卡补 card_key 与三档措辞：前端据此显示「确定 / 倾向 / 只能给方向」，
+    # 反馈按钮也靠 card_key 落库（见 app/diagnose/feedback.py）。
+    kept = feedback_store.attach(kept)
 
     return {
         "as_of": as_of_d.isoformat(),
@@ -666,6 +766,7 @@ def build_diagnosis(
             "dropped": dropped[:10],
             "promo_share": result.meta.get("promo_share"),
             "promo_dominated": bool(result.meta.get("promo_dominated")),
+            "guard": guard_meta,
             "critic": {
                 "engine": "rules-v1",
                 "checked": len(verdicts),

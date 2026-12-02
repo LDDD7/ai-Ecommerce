@@ -1,5 +1,13 @@
-import { useState } from "react";
-import type { Diagnose, DiagnosisCard, Evidence } from "../api";
+import { useEffect, useState } from "react";
+import type {
+  Diagnose,
+  DiagnosisCard,
+  Digest,
+  Evidence,
+  FeedbackVerdict,
+  Reputation,
+} from "../api";
+import { getDigest, getReputation, postFeedback } from "../api";
 import CreativePanel from "./CreativePanel";
 import { byUnit, money, pct, ratio } from "../format";
 
@@ -84,7 +92,208 @@ function MaterialBlock({ card, onImprove }: { card: DiagnosisCard; onImprove?: (
   );
 }
 
-function Card({ card, rank, onImprove }: { card: DiagnosisCard; rank: number; onImprove?: (req: Improve) => void }) {
+const FEEDBACK_OPTIONS: { verdict: FeedbackVerdict; label: string; hint: string }[] = [
+  { verdict: "correct", label: "对", hint: "确实是这样" },
+  { verdict: "wrong", label: "错", hint: "不是这个原因" },
+  { verdict: "unclear", label: "说不清", hint: "证据不够，没法判断" },
+];
+
+/** 一张卡的「对/错/说不清」：落库后按钮变状态，不刷新页面。 */
+function Feedback({ card, asOf }: { card: DiagnosisCard; asOf: string }) {
+  const [sent, setSent] = useState<FeedbackVerdict | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const key = card.card_key ?? "";
+
+  const submit = async (verdict: FeedbackVerdict) => {
+    if (!key || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await postFeedback(key, asOf, verdict);
+      setSent(verdict);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "提交失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="dcard__fb">
+      <span className="dcard__fbq">这张卡判断得对吗？</span>
+      {FEEDBACK_OPTIONS.map((opt) => (
+        <button
+          key={opt.verdict}
+          type="button"
+          className={`dxfb dxfb--${opt.verdict}${sent === opt.verdict ? " is-sent" : ""}`}
+          title={opt.hint}
+          disabled={busy || !key}
+          onClick={() => submit(opt.verdict)}
+        >
+          {sent === opt.verdict ? `已记「${opt.label}」` : opt.label}
+        </button>
+      ))}
+      {error ? <span className="dcard__fberr">{error}</span> : null}
+    </div>
+  );
+}
+
+function DigestBlock({ asOf }: { asOf: string }) {
+  const [digest, setDigest] = useState<Digest | null>(null);
+  const [error, setError] = useState("");
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    getDigest(asOf)
+      .then((d) => {
+        if (alive) setDigest(d);
+      })
+      .catch((e: unknown) => {
+        if (alive) setError(e instanceof Error ? e.message : "摘要加载失败");
+      });
+    return () => {
+      alive = false;
+    };
+  }, [asOf]);
+
+  const copy = async () => {
+    if (!digest) return;
+    try {
+      await navigator.clipboard.writeText(digest.text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      setError("浏览器不允许写剪贴板，请手动选中复制");
+    }
+  };
+
+  return (
+    <section className="panel dx-digest">
+      <h2>
+        今日巡检
+        <em className="panel__count">
+          {digest ? `新 ${digest.counts.new} · 可确定 ${digest.counts.firm}` : "加载中…"}
+        </em>
+        {digest ? (
+          <button type="button" className="dx-digest__copy" onClick={copy}>
+            {copied ? "已复制" : "复制摘要"}
+          </button>
+        ) : null}
+      </h2>
+      {error ? <p className="note">{error}</p> : null}
+      {digest ? (
+        <>
+          <pre className="dx-digest__text">{digest.text}</pre>
+          {digest.accuracy.total > 0 ? (
+            <p className="note">
+              近 {digest.accuracy.window_days} 天人工判断 {digest.accuracy.total} 次
+              {digest.accuracy.accuracy !== null
+                ? `，准确率 ${Math.round(digest.accuracy.accuracy * 100)}%`
+                : ""}
+            </p>
+          ) : (
+            <p className="note">还没有人工判断——在下面每张卡上点「对 / 错 / 说不清」，这里就会累计准确率。</p>
+          )}
+        </>
+      ) : null}
+    </section>
+  );
+}
+
+function ReputationBlock({ asOf }: { asOf: string }) {
+  const [rep, setRep] = useState<Reputation | null>(null);
+  const [error, setError] = useState("");
+  const [open, setOpen] = useState(true);
+
+  useEffect(() => {
+    let alive = true;
+    getReputation(asOf)
+      .then((r) => {
+        if (alive) {
+          setRep(r);
+          setError("");
+        }
+      })
+      .catch((e: unknown) => {
+        if (alive) setError(e instanceof Error ? e.message : "口碑观察加载失败");
+      });
+    return () => {
+      alive = false;
+    };
+  }, [asOf]);
+
+  if (error) return null;
+  if (!rep) return null;
+  // 没数据就整块不出，避免在演示日刷一排「无」
+  if (rep.count === 0 && !open) return null;
+
+  return (
+    <section className="panel dx-rep">
+      <h2>
+        口碑观察
+        <em className="panel__count">仅供参考 · {rep.count} 个 SKU</em>
+        <button type="button" className="dx-rep__toggle" onClick={() => setOpen((v) => !v)}>
+          {open ? "收起" : "展开"}
+        </button>
+      </h2>
+      {open ? (
+        <>
+          <p className="dx-rep__hint">{rep.disclaimer}</p>
+          {rep.count === 0 ? (
+            <p className="note">
+              近 {rep.window_days} 天没有「评价量够、评分明显下滑」的 SKU
+              （门槛：≥{rep.min_reviews} 条评价、跌幅 ≥{Math.round(rep.min_drop * 10) / 10} 分）。
+            </p>
+          ) : (
+            <table className="dx-rep__table">
+              <thead>
+                <tr>
+                  <th>商品</th>
+                  <th className="num">评分（前 → 近）</th>
+                  <th className="num">跌幅</th>
+                  <th className="num">评价数</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rep.items.map((item) => (
+                  <tr key={item.sku_id}>
+                    <td data-label="商品">
+                      <b>{item.title || item.sku_id}</b>
+                      <em>{item.sku_id}</em>
+                    </td>
+                    <td className="num" data-label="评分">
+                      {item.rating_before.toFixed(2)} → {item.rating_now.toFixed(2)}
+                    </td>
+                    <td className="num down" data-label="跌幅">
+                      -{item.drop.toFixed(2)}
+                    </td>
+                    <td className="num" data-label="评价数">
+                      {item.reviews_now} / {item.reviews_before}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </>
+      ) : null}
+    </section>
+  );
+}
+
+function Card({
+  card,
+  rank,
+  asOf,
+  onImprove,
+}: {
+  card: DiagnosisCard;
+  rank: number;
+  asOf: string;
+  onImprove?: (req: Improve) => void;
+}) {
   return (
     <article className="dcard">
       <header className="dcard__head">
@@ -99,6 +308,11 @@ function Card({ card, rank, onImprove }: { card: DiagnosisCard; rank: number; on
               <span className={`replan-tag replan-tag--${card.replan.action}`}>
                 {" "}
                 复审 {REPLAN_LABEL[card.replan.action] ?? card.replan.action}
+              </span>
+            ) : null}
+            {card.wording ? (
+              <span className={`dcard__wording dcard__wording--${card.wording.tier}`} title={card.wording.hint}>
+                {card.wording.label}
               </span>
             ) : null}
           </p>
@@ -153,6 +367,8 @@ function Card({ card, rank, onImprove }: { card: DiagnosisCard; rank: number; on
         </p>
       ) : null}
 
+      <Feedback card={card} asOf={asOf} />
+
       {card.caveats.length > 0 ? (
         <ul className="caveats">
           {card.caveats.map((c) => (
@@ -172,11 +388,15 @@ export default function Diagnosis({
   onApplied?: (actionId: string) => void;
 }) {
   const { gmv, funnel, cards, meta } = diagnose;
+  const asOf = diagnose.as_of;
   const critic = meta.critic ?? null;
   const [creative, setCreative] = useState<Improve | null>(null);
 
   return (
     <>
+      <DigestBlock asOf={asOf} />
+      <ReputationBlock asOf={asOf} />
+
       <section className="panel">
         <h2>成交额恒等式</h2>
         <p className="panel__lead">{gmv.summary}</p>
@@ -216,7 +436,7 @@ export default function Diagnosis({
         {cards.length === 0 ? <p className="note">本期没有达到阈值的异常，店铺状态平稳。</p> : null}
         <div className="dcards">
           {cards.map((c, i) => (
-            <Card key={c.card_id} card={c} rank={i + 1} onImprove={setCreative} />
+            <Card key={c.card_id} card={c} rank={i + 1} asOf={asOf} onImprove={setCreative} />
           ))}
         </div>
         {critic ? (

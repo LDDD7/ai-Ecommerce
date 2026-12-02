@@ -1,0 +1,74 @@
+# WooCommerce REST API v3 —— 只读拉订单。
+#
+# 准备：WooCommerce → 设置 → 高级 → REST API → 新建密钥，权限选「只读」，
+# 拿到 consumer key / consumer secret（二者都放查询串，HTTPS 下才安全）。
+id: woocommerce
+label: WooCommerce
+version: 1
+base_url: https://{site}
+docs: https://woocommerce.github.io/woocommerce-rest-api-docs/
+note: 需要 REST API 的只读密钥（consumer key / consumer secret）；只读。
+vars:
+  - name: site
+    label: 站点地址
+    required: true
+    example: shop.example.com
+secrets:
+  - name: consumer_key
+    label: Consumer key
+    required: true
+  - name: consumer_secret
+    label: Consumer secret
+    required: true
+datasets:
+  orders:
+    path: /wp-json/wc/v3/orders
+    method: GET
+    auth:
+      type: query
+      name: consumer_key
+      secret: consumer_key
+      extra_name: consumer_secret
+      extra_secret: consumer_secret
+    items_path: ""
+    time_filter:
+      param: after
+      until_param: before
+    pagination:
+      type: page
+      page_param: page
+      size_param: per_page
+      page_size: 100
+      max_pages: 20
+    explode:
+      path: line_items
+      max_items: 200
+    fields:
+      order_id:
+        format: "{parent.id}-{item.sku}"
+        fallback_format: "{parent.id}-{item.id}"
+        type: str
+      dt:
+        from: parent.date_created
+        type: date
+      sku_id:
+        from: [item.sku, item.id]
+        type: str
+      qty:
+        from: item.quantity
+        type: int
+        default: 1
+      unit_price:
+        from: item.price
+        type: money
+      pay_amount:
+        from: parent.total
+        type: money
+      discount:
+        from: parent.discount_total
+        type: money
+        default: 0
+      status:
+        from: parent.status
+        type: str
+        default: paid

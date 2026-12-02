@@ -12,7 +12,7 @@ import secrets
 from pathlib import Path
 from typing import Any
 
-from app.ingest import quality, store
+from app.ingest import quality, store, templates
 from app.ingest.canonical import DATASETS, canonical_payload
 from app.ingest.detect import apply_mapping, detect
 from app.ingest.loaders import Table, read_table
@@ -40,6 +40,8 @@ def save_preview(
     *,
     dataset: str | None = None,
     mapping: dict[str, str] | None = None,
+    template_id: str | None = None,
+    db_path: str | None = None,
     root: Path,
 ) -> dict[str, Any]:
     if not data:
@@ -56,6 +58,20 @@ def save_preview(
     if target not in DATASETS:
         raise PreviewError("认不出这是订单、流量、商品还是退款表，请手动指定")
 
+    # 映射优先级：界面手改 > 选中的模板 > 自动识别。
+    used_template: dict[str, Any] | None = None
+    if not mapping and template_id and db_path:
+        try:
+            used_template = templates.get_template(db_path, template_id)
+        except LookupError as exc:
+            raise PreviewError(str(exc)) from exc
+        if used_template["dataset"] != target:
+            raise PreviewError(
+                f"这个模板是给「{DATASETS[used_template['dataset']].label}」用的，"
+                f"和当前识别的「{DATASETS[target].label}」不一致"
+            )
+        mapping = templates.apply(used_template, table.headers)
+
     final_mapping = mapping or (detection.mapping if detection else {})
     if not final_mapping:
         raise PreviewError("没有可用的字段映射")
@@ -68,6 +84,10 @@ def save_preview(
     ]
     if missing:
         raise PreviewError("缺少必需字段：" + "、".join(missing))
+
+    suggestions = (
+        templates.suggest(db_path, table.headers, dataset=target) if db_path else []
+    )
 
     report = quality.check(target, table, final_mapping)
     token = secrets.token_hex(8)
@@ -99,6 +119,12 @@ def save_preview(
         "row_count": len(table.rows),
         "mapping": final_mapping,
         "detection": detection.as_dict() if detection else None,
+        "templates": suggestions,
+        "template_used": (
+            {"template_id": used_template["template_id"], "name": used_template["name"]}
+            if used_template
+            else None
+        ),
         "report": report.as_dict(),
         "preview_rows": table.dict_rows()[:5],
     }

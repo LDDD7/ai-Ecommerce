@@ -6,6 +6,7 @@ import logging
 import copy
 import sqlite3
 import time
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.core import auth
+from app.core import auth, observability
 from app.core.cache import get_cache
 from app.core.config import get_settings
 from app.core.guards import actor_of, require_role
@@ -57,6 +58,7 @@ def health() -> dict[str, Any]:
         },
         "catalog_version": load_catalog().version,
         "metrics_count": len(load_catalog().metrics),
+        "observability": observability.snapshot(),
     }
     if db.exists():
         import sqlite3
@@ -71,6 +73,29 @@ def health() -> dict[str, Any]:
         info["status"] = "degraded"
         info["hint"] = "先跑 python -m app.data.seed 生成数据"
     return info
+
+
+@router.get("/llm/usage")
+def llm_usage(request: Request, day: str | None = None) -> dict[str, Any]:
+    """今天（或指定日）的模型调用额度：自己用了多少、全店用了多少。"""
+    from app.core import budget as budget_mod
+
+    settings = get_settings()
+    try:
+        who = getattr(request.state, "user", None)
+        actor = getattr(who, "name", "system") if who is not None else "system"
+    except Exception:  # noqa: BLE001 - 拿不到就按系统计
+        actor = "system"
+    body = budget_mod.peek(
+        settings.db_path,
+        user_limit=settings.llm_daily_user_calls,
+        total_limit=settings.llm_daily_total_calls,
+        day=day,
+        actor=actor,
+    )
+    body["enabled"] = bool(settings.llm_budget_enabled)
+    body["actor"] = actor
+    return body
 
 
 @router.get("/llm/probe")
@@ -318,6 +343,118 @@ def diagnose_get(
             replan=replan,
         )
     )
+
+
+class FeedbackRequest(BaseModel):
+    card_key: str = Field(min_length=3, max_length=120)
+    as_of: str | None = None
+    verdict: str
+    note: str = Field(default="", max_length=200)
+
+
+@router.post("/diagnose/feedback")
+def diagnose_feedback(req: FeedbackRequest, request: Request) -> dict[str, Any]:
+    """运营对一张卡的判断：对 / 错 / 说不清。同一天重复点覆盖。"""
+    from app.diagnose import feedback as feedback_store
+
+    settings = get_settings()
+    if req.verdict not in feedback_store.VERDICTS:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_verdict", "message": "verdict 只能是 correct / wrong / unclear"},
+        )
+    day = req.as_of or settings.demo_as_of
+    try:
+        saved = feedback_store.record(
+            settings.db_path,
+            card_key=req.card_key,
+            as_of=day,
+            verdict=req.verdict,
+            note=req.note,
+            actor=actor_of(request, fallback="系统"),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail={"error": "invalid_feedback", "message": str(exc)}
+        ) from None
+    return {**saved, "label": feedback_store.VERDICT_LABEL[req.verdict]}
+
+
+@router.get("/diagnose/accuracy")
+def diagnose_accuracy(
+    days: int = 30,
+    as_of: str | None = None,
+) -> dict[str, Any]:
+    """最近 N 天人工判断的准确率（整体 + 分根因）。"""
+    from app.diagnose import feedback as feedback_store
+
+    settings = get_settings()
+    if not 1 <= days <= 365:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_window", "message": "days 需要在 1~365 之间"},
+        )
+    try:
+        day = date.fromisoformat(as_of) if as_of else date.fromisoformat(settings.demo_as_of)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_date", "message": "as_of 必须是 YYYY-MM-DD 格式"},
+        ) from None
+    return feedback_store.summary(settings.db_path, days=days, as_of=day)
+
+
+@router.get("/diagnose/digest")
+def diagnose_digest(
+    as_of: str | None = None,
+    window_days: int = 7,
+    max_cards: int = 5,
+) -> dict[str, Any]:
+    """每日巡检摘要：一段可直接贴群的话 + 结构化卡片清单。"""
+    from app.diagnose import digest as digest_builder
+
+    settings = get_settings()
+    body = _run_diagnosis(
+        DiagnoseRequest(as_of=as_of, window_days=window_days, max_cards=max_cards)
+    )
+    try:
+        day = date.fromisoformat(body["as_of"])
+    except (KeyError, ValueError):
+        day = date.fromisoformat(settings.demo_as_of)
+    return digest_builder.build(settings.db_path, as_of=day, cards=body.get("cards") or [])
+
+
+@router.get("/diagnose/reputation")
+def diagnose_reputation(
+    as_of: str | None = None,
+    window_days: int = 14,
+    baseline_days: int = 28,
+    limit: int = 10,
+) -> dict[str, Any]:
+    """口碑观察：评分明显下滑的 SKU 清单（不是诊断结论，只提示值得看一眼）。"""
+    from app.diagnose import reputation as reputation_mod
+
+    settings = get_settings()
+    try:
+        day = date.fromisoformat(as_of) if as_of else date.fromisoformat(settings.demo_as_of)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_date", "message": "as_of 必须是 YYYY-MM-DD 格式"},
+        ) from None
+    try:
+        return reputation_mod.observe(
+            settings.db_path,
+            as_of=day,
+            window_days=window_days,
+            baseline_days=baseline_days,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_window", "message": str(exc)},
+        ) from None
 
 
 class ChatRequest(BaseModel):

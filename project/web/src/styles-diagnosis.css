@@ -291,14 +291,14 @@
   margin: 16px 0 4px;
   padding: 14px;
   border: 1px solid #ececee;
-  border-radius: 16px;
+  border-radius: var(--r-md);
   background: #fbfbfc;
 }
 
 .material__shot {
   inline-size: 104px;
   block-size: 104px;
-  border-radius: 10px;
+  border-radius: var(--r-md);
   object-fit: cover;
   background: #efefef;
 }
@@ -333,7 +333,7 @@
   margin-inline-start: auto;
   padding: 4px 12px;
   border: 1px solid var(--blue);
-  border-radius: 999px;
+  border-radius: var(--r-md);
   background: transparent;
   color: var(--blue);
   font: inherit;
@@ -414,7 +414,7 @@
   display: inline-block;
   margin-inline-start: 6px;
   padding: 1px 6px;
-  border-radius: 999px;
+  border-radius: var(--r-md);
   font-size: 11.5px;
   font-weight: 500;
   letter-spacing: 0.01em;
@@ -439,3 +439,189 @@
   background: rgb(154 91 0 / 10%);
 }
 
+
+/* 三档措辞：确定 / 倾向 / 只能给方向 —— 语气靠颜色与字重区分，不靠图标 */
+.dcard__wording {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+  vertical-align: 1px;
+}
+.dcard__wording--firm {
+  border-color: var(--ink);
+  color: var(--ink);
+  font-weight: 600;
+}
+.dcard__wording--lean {
+  border-color: var(--blue);
+  color: var(--blue);
+}
+.dcard__wording--lead {
+  border-style: dashed;
+  color: var(--ink-3);
+}
+
+/* 每张卡的人工判断按钮 */
+.dcard__fb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+}
+.dcard__fbq {
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+.dxfb {
+  padding: 3px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.dxfb:hover:not(:disabled) {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+.dxfb:focus-visible {
+  outline: 2px solid var(--seal);
+  outline-offset: 2px;
+}
+.dxfb:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.dxfb.is-sent {
+  border-color: var(--seal);
+  color: var(--seal);
+}
+.dcard__fberr {
+  font-size: 12px;
+  color: var(--seal);
+}
+
+/* 今日巡检摘要 */
+.dx-digest h2 {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.dx-digest__copy {
+  margin-left: auto;
+  padding: 2px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.dx-digest__copy:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+.dx-digest__copy:focus-visible {
+  outline: 2px solid var(--seal);
+  outline-offset: 2px;
+}
+.dx-digest__text {
+  margin: 10px 0 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--seal);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.dx-rep {
+  margin-top: 0;
+}
+.dx-rep__toggle {
+  margin-left: auto;
+  border: 0;
+  background: none;
+  color: var(--ink-3);
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.dx-rep__toggle:focus-visible {
+  outline: 2px solid var(--seal);
+  outline-offset: 2px;
+}
+.dx-rep__hint {
+  margin: 0 0 10px;
+  color: var(--ink-3);
+  font-size: 12.5px;
+}
+.dx-rep__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.dx-rep__table th {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line-strong);
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  text-align: left;
+}
+.dx-rep__table td {
+  padding: 8px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+.dx-rep__table td em {
+  display: block;
+  margin-top: 2px;
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-style: normal;
+}
+
+@media (max-width: 640px) {
+  .dcard__wording {
+    display: block;
+    margin: 6px 0 0;
+    width: fit-content;
+  }
+  .dx-rep__table thead {
+    display: none;
+  }
+  .dx-rep__table tr {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px 10px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .dx-rep__table td {
+    padding: 0;
+    border: 0;
+  }
+  .dx-rep__table td::before {
+    content: attr(data-label) " ";
+    color: var(--ink-3);
+    font-size: 11px;
+  }
+}

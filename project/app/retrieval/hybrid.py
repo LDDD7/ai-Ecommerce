@@ -74,7 +74,11 @@ def search(
     fts_score = {(row[0], row[1]): row[2] for row in fts_rows}
     meta["fts"] = len(fts_ranking)
 
-    use_vec = embed.available() if with_vec is None else with_vec
+    # 预热没完成时不要在这里触发加载（bge-m3 首次加载十几秒）：
+    # 这次先只用 FTS，meta.degraded=True 说明原因，下一次请求再走向量。
+    use_vec = embed.ready() if with_vec is None else with_vec
+    if with_vec is None and not use_vec:
+        meta["vec_pending"] = True
     vec_ranking: list[tuple[str, str]] = []
     vec_rank: dict[tuple[str, str], int] = {}
     vec_score: dict[tuple[str, str], float] = {}

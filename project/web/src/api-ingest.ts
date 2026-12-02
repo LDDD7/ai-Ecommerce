@@ -40,6 +40,25 @@ export type QualityReport = {
   sample: Record<string, unknown>[];
 };
 
+export type TemplateSuggestion = {
+  template_id: string;
+  name: string;
+  dataset: string;
+  score: number;
+  matched: string[];
+};
+
+export type TemplateItem = {
+  template_id: string;
+  name: string;
+  dataset: string;
+  mapping: Record<string, string>;
+  headers: string[];
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
 export type IngestPreview = {
   token: string;
   dataset: string;
@@ -55,6 +74,8 @@ export type IngestPreview = {
     missing: string[];
     meta: Record<string, unknown>;
   } | null;
+  templates: TemplateSuggestion[];
+  template_used: { template_id: string; name: string } | null;
   report: QualityReport;
   preview_rows: Record<string, unknown>[];
 };
@@ -111,11 +132,17 @@ export function getIngestRuns(): Promise<{ items: IngestRun[]; count: number }> 
 
 export type PreviewResult = { ok: true; data: IngestPreview } | { ok: false; message: string };
 
-export async function previewIngest(file: File, dataset: string | null, mapping: Record<string, string> | null): Promise<PreviewResult> {
+export async function previewIngest(
+  file: File,
+  dataset: string | null,
+  mapping: Record<string, string> | null,
+  templateId: string | null = null,
+): Promise<PreviewResult> {
   const form = new FormData();
   form.append("file", file, file.name);
   if (dataset) form.append("dataset", dataset);
   if (mapping && Object.keys(mapping).length) form.append("mapping", JSON.stringify(mapping));
+  if (templateId) form.append("template_id", templateId);
   try {
     const data = await json<IngestPreview>("/api/ingest/preview", { method: "POST", body: form });
     return { ok: true, data };
@@ -197,10 +224,149 @@ export type UndoResult = {
   capabilities: IngestCapabilities;
 };
 
+export type HealthDataset = {
+  key: string;
+  label: string;
+  table: string;
+  rows: number;
+  exists: boolean;
+  span: { start: string; end: string; days: number } | null;
+  gap_days: number;
+  gap_samples: string[][];
+  stale_days: number | null;
+  last_run: { run_id: string; file: string; verdict: string; at: string; status: string } | null;
+  status: "ok" | "warn" | "empty";
+  problems: string[];
+  metrics: string[];
+};
+
+export type RootCauseReadiness = {
+  code: string;
+  name: string;
+  needs: string[];
+  ready: boolean;
+  missing: string[];
+};
+
+export type IngestHealth = {
+  score: number;
+  grade: "A" | "B" | "C" | "D";
+  datasets: HealthDataset[];
+  metrics: { ready: string[]; missing: string[]; ready_count: number; total: number };
+  root_causes: RootCauseReadiness[];
+  promo_days: number;
+  worst_stale_days: number | null;
+  notes: string[];
+  thresholds: Record<string, unknown>;
+};
+
+export function getIngestHealth(): Promise<IngestHealth> {
+  return json<IngestHealth>("/api/ingest/health");
+}
+
 export function undoIngest(runId: string): Promise<UndoResult> {
   return json<UndoResult>("/api/ingest/undo", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ run_id: runId }),
+  });
+}
+
+export function getTemplates(dataset?: string | null): Promise<{ items: TemplateItem[]; count: number }> {
+  const query = dataset ? `?dataset=${encodeURIComponent(dataset)}` : "";
+  return json<{ items: TemplateItem[]; count: number }>(`/api/ingest/templates${query}`);
+}
+
+export function saveTemplate(payload: {
+  name: string;
+  dataset: string;
+  mapping: Record<string, string>;
+  headers: string[];
+}): Promise<TemplateItem & { created: boolean }> {
+  return json<TemplateItem & { created: boolean }>("/api/ingest/templates", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteTemplate(templateId: string): Promise<{ deleted: string }> {
+  return json<{ deleted: string }>(`/api/ingest/templates/${encodeURIComponent(templateId)}`, {
+    method: "DELETE",
+  });
+}
+
+// ---------- 平台直连（L2：配置驱动，不写代码） ----------
+
+export type ProfileVar = { name: string; label: string; required?: boolean; value?: string; hint?: string };
+export type ProfileSecret = { name: string; label: string; configured: boolean; masked: string };
+export type IngestProfile = {
+  id: string;
+  label: string;
+  base_url: string;
+  vars: ProfileVar[];
+  secrets: ProfileSecret[];
+  datasets: string[];
+  ready: boolean;
+  missing: string[];
+  note?: string;
+};
+
+export type PullResult = {
+  profile: string;
+  profile_label: string;
+  dataset: string;
+  since: string | null;
+  until: string | null;
+  fetched: number;
+  rows: number;
+  dropped: number;
+  errors: string[];
+  pages: number;
+  requests: number;
+  stopped: string;
+  elapsed_ms: number;
+  dry_run: boolean;
+  sample: Record<string, unknown>[];
+  committed?: boolean;
+  reason?: string;
+  run?: {
+    run_id: string;
+    inserted: number;
+    updated: number;
+    unchanged: number;
+    verdict: string;
+    rows_written: number;
+  };
+};
+
+export function getProfiles(): Promise<{ items: IngestProfile[]; count: number }> {
+  return json<{ items: IngestProfile[]; count: number }>("/api/ingest/profiles");
+}
+
+export function saveProfileConfig(
+  profileId: string,
+  payload: { vars?: Record<string, string>; secrets?: Record<string, string> },
+): Promise<IngestProfile> {
+  return json<IngestProfile>(`/api/ingest/profiles/${encodeURIComponent(profileId)}/config`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function pullRemote(payload: {
+  profile_id: string;
+  dataset: string;
+  vars?: Record<string, string>;
+  since?: string;
+  until?: string;
+  dry_run: boolean;
+  max_pages?: number;
+}): Promise<PullResult> {
+  return json<PullResult>("/api/ingest/pull", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
   });
 }

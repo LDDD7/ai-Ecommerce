@@ -72,6 +72,9 @@ agg_daily            54,000                              search_fts（FTS5）
 | `app_setting` | 设置页的覆盖值（空值 = 删除覆盖，回到 `.env`） |
 | `llm_cache` / `vision_cache` | 模型结果缓存（键含模型名与 prompt 版本；视觉另含图片 sha256） |
 | `ingest_run` / `ingest_undo` | 导入批次（新增/变更/无变化/状态）与撤销用的改前值（zlib） |
+| `ingest_template` | 列映射模板（`dataset + name` 唯一，存表头快照与字段映射） |
+| `ingest_secret` | 平台直连的密钥（`profile_id + name` 唯一；接口只回掩码） |
+| `ingest_profile_var` | 平台直连的变量（店铺域名等，可明文） |
 | `action_log` / `audit_log` | 动作状态机与审计事件（`drafted/approved/rejected/executed/rolled_back`） |
 | `creative_draft` | 创意工单草稿（图路径、文案、合规、改法） |
 | `promo_calendar` | 商家声明的促销期（`rebuild_flags` 写回 `dim_date`） |
@@ -158,3 +161,19 @@ agg_daily            54,000                              search_fts（FTS5）
 python -m app.data.seed          # 生成（约 40s）
 python -m tools.rerender_images  # 重画主图（约 30s，可选）
 ```
+
+## Studio（生产域）六张表
+
+与分析域同库不同前缀，将来要拆库只需搬这六张：
+
+| 表 | 主键 | 关键列 | 说明 |
+|---|---|---|---|
+| `studio_brief` | `brief_id` | `sku_id`、`goal`、`channel`、`constraints_json`、`status`（draft/planned/generating/reviewing/ready/failed） | 一张工单 = 一次「要什么」 |
+| `studio_asset` | `asset_id` | `brief_id`（FK，级联删）、`kind`（image/copy）、`path`、`prompt`、`model`、`meta_json` | 生成出来的图或文案 |
+| `studio_review` | `review_id` | `asset_id`（FK）、`verdict`（pass/warn/fail）、`score`、`issues_json` | 质检结论，一张素材可多次 |
+| `studio_listing` | `listing_id` | `brief_id`（FK）、`title`、`bullets_json`、`description`、`price`、`compliance_json`、`status` | 上架草稿 |
+| `kb_doc` | `doc_id` | `sha256`（唯一）、`source_type`（md/txt/html/pdf/docx/csv/xlsx/url）、`status`、`meta_json` | 知识库原件，按 sha256 去重 |
+| `kb_chunk` | `chunk_id` | `doc_id`（FK）、`ordinal`、（`doc_id`, `ordinal`）唯一、`text`、`tokens` | 切块，P3 才会写 |
+
+两条约束写在建表里：`studio_asset` / `studio_review` / `studio_listing` 对父表 `ON DELETE CASCADE`，
+`kb_doc(sha256)` 唯一（重复上传返回原记录，不重复入库）。

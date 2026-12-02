@@ -95,8 +95,18 @@ export type MaterialBlock = {
   degraded: boolean;
 };
 
+export type Wording = {
+  tier: "firm" | "lean" | "lead" | string;
+  label: string;
+  hint: string;
+};
+
 export type DiagnosisCard = {
   card_id: string;
+  /** code|dim|value，反馈按钮按这个键落库 */
+  card_key?: string;
+  /** 三档措辞：确定 / 倾向 / 只能给方向 */
+  wording?: Wording;
   code: string;
   title: string;
   headline: string;
@@ -246,6 +256,90 @@ export const getDiagnose = (asOf?: string, windowDays = 7, maxCards = 5, materia
   });
   if (asOf) q.set("as_of", asOf);
   return requestJson<Diagnose>(`/api/diagnose?${q.toString()}`);
+};
+
+export type FeedbackVerdict = "correct" | "wrong" | "unclear";
+
+export const postFeedback = (
+  cardKey: string,
+  asOf: string | undefined,
+  verdict: FeedbackVerdict,
+  note = "",
+) =>
+  requestJson<{ card_key: string; as_of: string; verdict: string; label: string }>(
+    "/api/diagnose/feedback",
+    { method: "POST", body: JSON.stringify({ card_key: cardKey, as_of: asOf, verdict, note }) },
+  );
+
+export type AccuracyByCode = Record<
+  string,
+  { correct: number; wrong: number; unclear: number; accuracy: number | null }
+>;
+
+export type Accuracy = {
+  window: { start: string; end: string; days: number };
+  total: number;
+  counts: { correct: number; wrong: number; unclear: number };
+  accuracy: number | null;
+  by_code: AccuracyByCode;
+};
+
+export const getAccuracy = (days = 30, asOf?: string) => {
+  const q = new URLSearchParams({ days: String(days) });
+  if (asOf) q.set("as_of", asOf);
+  return requestJson<Accuracy>(`/api/diagnose/accuracy?${q.toString()}`);
+};
+
+export type Digest = {
+  as_of: string;
+  generated_at: string;
+  counts: { total: number; new: number; firm: number };
+  items: {
+    card_key: string;
+    code: string;
+    title: string;
+    scope: { dim: string; dim_label: string; dim_value: string } | null;
+    confidence: number;
+    wording: Wording;
+    is_new: boolean;
+    gmv_impact: number | null;
+  }[];
+  accuracy: { total: number; accuracy: number | null; window_days: number };
+  text: string;
+};
+
+export const getDigest = (asOf?: string, maxCards = 5) => {
+  const q = new URLSearchParams({ max_cards: String(maxCards) });
+  if (asOf) q.set("as_of", asOf);
+  return requestJson<Digest>(`/api/diagnose/digest?${q.toString()}`);
+};
+
+export type ReputationItem = {
+  sku_id: string;
+  title: string;
+  rating_now: number;
+  rating_before: number;
+  drop: number;
+  reviews_now: number;
+  reviews_before: number;
+  text: string;
+};
+
+export type Reputation = {
+  as_of: string;
+  window_days: number;
+  baseline_days: number;
+  min_reviews: number;
+  min_drop: number;
+  count: number;
+  items: ReputationItem[];
+  disclaimer: string;
+};
+
+export const getReputation = (asOf?: string, windowDays = 14, limit = 10) => {
+  const q = new URLSearchParams({ window_days: String(windowDays), limit: String(limit) });
+  if (asOf) q.set("as_of", asOf);
+  return requestJson<Reputation>(`/api/diagnose/reputation?${q.toString()}`);
 };
 
 /* ---------------------------------- 问诊 ---------------------------------- */
@@ -621,6 +715,10 @@ export type ActionList = {
   total: number;
   /** 按状态计数；跟随 type 过滤，不随 limit 截断 */
   status_counts: Record<string, number>;
+  /** 本页起点（M3 分页） */
+  offset: number;
+  /** 后面还有没有（前端只看这个字段） */
+  has_more: boolean;
 };
 
 export type AuditEvent = {
@@ -667,10 +765,40 @@ const qs = (params: Record<string, string | number | undefined | null>) => {
 
 export const getActionTypes = () => requestJson<ActionTypesPayload>("/api/actions/types");
 
-export const listActions = (p: { status?: string; type?: string; limit?: number } = {}) =>
-  requestJson<ActionList>(`/api/actions${qs({ status: p.status, type: p.type, limit: p.limit })}`);
+export const listActions = (p: { status?: string; type?: string; limit?: number; offset?: number } = {}) =>
+  requestJson<ActionList>(
+    `/api/actions${qs({ status: p.status, type: p.type, limit: p.limit, offset: p.offset })}`,
+  );
 
 export const getAction = (id: string) => requestJson<ActionItem>(`/api/actions/${encodeURIComponent(id)}`);
+
+/** 效果回看：执行后 3/7/14 天对比动作自己的 effect_metric */
+export type EffectWindow = {
+  days: number;
+  ready: boolean;
+  before: number | null;
+  after: number | null;
+  delta: number | null;
+  verdict: "effective" | "no_effect" | "worse" | "pending";
+  window: { before: [string, string]; after: [string, string] };
+};
+
+export type ActionEffectResult = {
+  action_id: string;
+  type: string;
+  metric: string;
+  day: string | null;
+  verdict: "effective" | "no_effect" | "worse" | "pending";
+  verdict_label?: string;
+  windows: EffectWindow[];
+  note: string;
+  computed_at?: string;
+};
+
+export const getActionEffect = (id: string, refresh = false) =>
+  requestJson<ActionEffectResult>(
+    `/api/actions/${encodeURIComponent(id)}/effect${refresh ? "?refresh=true" : ""}`,
+  );
 
 export const createAction = (p: {
   type: string;

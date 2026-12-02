@@ -1,6 +1,6 @@
 # 接口说明
 
-> 共 **52 个接口**，按域分组。所有接口都在 `/api` 前缀下（`/api/health`、`/api/diagnose` …）。
+> 共 **93 个接口**，按域分组。所有接口都在 `/api` 前缀下（`/api/health`、`/api/diagnose` …）。
 > 本文只写「怎么调、返回什么、什么情况会报错」；字段为什么这么设计看 [architecture.md](./architecture.md) 与 [data-model.md](./data-model.md)。
 
 ## 0. 约定
@@ -151,7 +151,7 @@ curl -N -b cookie.txt -X POST http://127.0.0.1:8000/api/chat \
 | POST | `/api/actions/dry-run` | 登录 | 只校验不改库：`{type, params, sku_id?}` |
 | POST | `/api/actions` | 登录 | 直接建动作（跳过 LLM 起草） |
 | POST | `/api/actions/draft` | 登录 | 按诊断上下文起草（`{sku_id, code, ...}`），body 是自由 JSON |
-| GET | `/api/actions?status=&type=&limit=50&offset=0` | 登录 | 列表 + `status_counts` + `total` |
+| GET | `/api/actions?status=&type=&limit=50&offset=0` | 登录 | 列表 + `status_counts` + `total` + `offset` + `has_more` |
 | GET | `/api/actions/{action_id}` | 登录 | 单个动作（含审计时间线） |
 | POST | `/api/actions/{action_id}/approve` | manager | `{approver?, role?, note?}`；risk 2 需 owner |
 | POST | `/api/actions/{action_id}/reject` | manager | `{actor?, reason}` |
@@ -174,16 +174,28 @@ curl -N -b cookie.txt -X POST http://127.0.0.1:8000/api/chat \
 
 `provider`：`local`（PIL 本地改图，默认）/ `dashscope`（百炼生图，要 key）/ 不传按设置页。合规 `fail` 时不能起草。
 
-## 7. 数据接入（6）
+## 7. 数据接入（14）
 
 | 方法 | 路径 | 角色 | 说明 |
 |---|---|---|---|
 | GET | `/api/ingest/schema` | 登录 | 四类数据（orders/traffic/products/refunds）的字段、别名、质量规则 |
-| POST | `/api/ingest/preview` | owner | `multipart`：`file`、`dataset?`、`mapping?`（JSON 串）→ 识别 + 质量报告 + token |
+| POST | `/api/ingest/preview` | owner | `multipart`：`file`、`dataset?`、`mapping?`（JSON 串）、`template_id?` → 识别 + 质量报告 + token；返回 `templates`（推荐模板）与 `template_used` |
 | POST | `/api/ingest/commit` | owner | `{token, allow_warn?, confirm_changes?}`；有行会改已有数据时 **409** 要确认 |
 | POST | `/api/ingest/undo` | owner | `{run_id}` 撤销这一批（删新增行、还原改动行） |
 | GET | `/api/ingest/runs?limit=20` | 登录 | 批次记录：新增/变更/无变化、状态 |
 | GET | `/api/ingest/capabilities` | 登录 | 已有数据与缺失指标（缺流量就算不出曝光类根因） |
+| GET | `/api/ingest/health` | 登录 | 数据体检：每个数据集的覆盖 / 断档 / 新鲜度 / 状态，以及可用指标、可用根因、健康分 |
+| GET | `/api/ingest/templates?dataset=` | 登录 | 已保存的列映射模板 |
+| POST | `/api/ingest/templates` | owner | `{name, dataset, mapping, headers}` → 保存/覆盖（同数据集同名） |
+| DELETE | `/api/ingest/templates/{template_id}` | owner | 删除模板；不存在 → 404 `template_not_found` |
+| GET | `/api/ingest/profiles` | 登录 | 已配置的平台（Shopify / WooCommerce）：支持哪些数据集、还缺什么；密钥只回掩码 |
+| GET | `/api/ingest/profiles/{profile_id}` | 登录 | 单个平台的配置与就绪状态；未知 → 404 `profile_not_found` |
+| PUT | `/api/ingest/profiles/{profile_id}/config` | owner | `{vars?, secrets?}`；密钥传空串 = 删除；返回掩码与 `ready` |
+| POST | `/api/ingest/pull` | owner | `{profile_id, dataset?, vars?, since?, until?, dry_run?, max_pages?}`；默认 `dry_run=true` 只预览，`false` 才写库 |
+
+平台直连的流程是 **先试拉（`dry_run=true`）看条数与映射 → 再 `dry_run=false` 写入**；写入走同一套质量闸与幂等逻辑，失败时 `detail.code` 会是 `missing_secret` / `invalid_profile` / `missing_profile` / `pull_failed`（400）或 `remote_error`（502）。
+
+映射的优先级是 **界面手改 > 选中模板 > 自动识别**；用模板的典型流程是「先传一次让它自动识别 → 把识别结果存成模板 → 下个月的导出文件直接选模板」。
 
 ```bash
 curl -b cookie.txt -X POST http://127.0.0.1:8000/api/ingest/preview \
@@ -219,7 +231,128 @@ curl -b cookie.txt -X POST http://127.0.0.1:8000/api/ingest/preview \
 | POST | `/api/settings/reset` | 清掉全部数据库覆盖 |
 | POST | `/api/settings/test` | `{target:"chat"|"creative", base_url?, api_key?, model?}` 用 1 个 token 验 key |
 
-## 10. 错误码
+## 9.5 诊断反馈与巡检摘要（3）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/diagnose/feedback` | 对一张卡表态：`{card_key, as_of?, verdict: correct\|wrong\|unclear, note?}`；同 `(card_key, as_of)` 覆盖 |
+| GET | `/api/diagnose/accuracy?days=30&as_of=` | 人工判断的准确率（整体 + 分根因）；`unclear` 不计入分母 |
+| GET | `/api/diagnose/digest?as_of=&max_cards=5` | 每日巡检摘要：一段可直接贴群的话 + 卡片清单（`is_new` 由 `diagnosis_seen` 判定） |
+
+诊断卡现在带两个新字段：`card_key`（`code|dim|value`，反馈按钮的键）与
+`wording`（`{tier: firm|lean|lead, label: 确定|倾向|只能给方向, hint}`）。
+
+## 9.7 分页约定（M3，2026-12-01）
+
+列表类接口统一用 `limit + offset`，响应带三个字段：
+
+| 字段 | 含义 |
+|---|---|
+| `total` | 当前过滤条件下的总条数（不受 limit 截断） |
+| `offset` | 本次起点 |
+| `has_more` | `offset + len(items) < total`；前端只看这个字段决定要不要显示「加载更多」 |
+
+覆盖：`/api/actions`、`/api/effects`、`/api/studio/listings`、`/api/studio/kb/docs`。
+`limit` 上限 200（知识库 / 上架草稿）或 100（动作 / 效果），超出按上限处理，不报错。
+
+## 9.6 口碑观察（1）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/diagnose/reputation?as_of=&window_days=14&baseline_days=28&limit=10` | 近 14 天均分明显下滑的 SKU 清单；**不是诊断结论**，仅提示人工查看。窗口 7~60、基线 14~180，越界返回 400 `invalid_window` |
+
+## 9.7 可观测与预算（2）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/health` | 已含 `observability`：进程内请求数 / 5xx 数 / 慢请求数（≥1s）/ p95 / 最近慢请求清单；响应头带 `X-Request-ID` |
+| GET | `/api/llm/usage?day=` | 今天的模型调用额度：自己用了几次、全店几次、还剩多少、按人拆分 |
+
+所有接口的响应头都会回写 `X-Request-ID`：调用方传了就沿用，没传就生成 12 位。
+
+## 9.8 动作效果回看（3）
+
+动作执行后，用这个动作自己的目标指标（`effect_metric`）对比执行前 7 天，
+看 3 / 7 / 14 天三个窗口。执行日当天不计入（当天已经受动作影响）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/actions/{id}/effect?refresh=false` | 单个动作的效果；默认读缓存，`refresh=true` 重算；动作不存在 404 |
+| GET | `/api/effects?limit=50` | 已经算过的结论列表 + 按结论计数（**不会**临时重算） |
+| POST | `/api/effects/refresh` | 重算所有已执行动作；店长及以上（`require_role("owner")`） |
+
+返回骨架：
+
+```json
+{
+  "action_id": "act_374ad1791b4b",
+  "type": "restock_alert",
+  "metric": "stockout_rate",
+  "day": "2026-11-21",
+  "verdict": "pending",
+  "verdict_label": "待观察",
+  "windows": [
+    {"days": 3, "ready": false, "before": 0.2, "after": null,
+     "delta": null, "verdict": "pending",
+     "window": {"before": ["2026-11-14", "2026-11-20"],
+                "after": ["2026-11-22", "2026-11-24"]}}
+  ],
+  "note": "动作在 2026-11-21 执行，但库里最新数据只到 2026-11-18，还没有效果数据"
+}
+```
+
+判定口径：
+
+- 改善 ≥ **+10%** → `effective`（有效）；恶化 ≥ 10% → `worse`（变差）；中间 → `no_effect`（无明显变化）；
+- 越低越好的指标（断货率、退款率、退货率、点击成本）方向自动反过来；
+- 窗口没走完 → `pending`（待观察），**没有数就写「没有数」，不写「无效」**；
+- 基准是 0 时算不了百分比，但方向明确（断货率从 0 变成 0.5 → 变差），`delta` 为 `null`、`note` 说明原因。
+
+## 10. 生产域 Studio（24，P0 + P1 + P2 + P3）
+
+Studio 是「把问题变成能上的素材与文案」那一半。P1 起生成链已通：建工单 → `/run` 出图 + 质检 → 采纳进审批。知识库问答（P3）仍返回 501 `not_ready`；P2 的文案、合规、上架草稿与 CSV 已可用（**不假装成功**）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/studio/health` | 就绪状态（`ready` 五项）+ 六张表行数；登录可见 |
+| POST | `/api/studio/briefs` | 建工单，body `{sku_id, goal, channel?, style?, size?, constraints?}`；店长及以上；`sku_id` 必须形如 `SKU0292` |
+| GET | `/api/studio/briefs?limit=20` | 工单列表（按创建时间倒序） |
+| GET | `/api/studio/briefs/{brief_id}` | 工单详情；不存在 404 `brief_not_found` |
+| GET | `/api/studio/assets/{asset_id}` | 素材 + 质检记录 + `usable`；不存在 404 `asset_not_found` |
+| POST | `/api/studio/briefs/{brief_id}/run` | **跑生成链**（需求 → 规划 → 出图 → 质检），返回 `{brief, requirement, plan, asset, review, verdict, score}`；店长及以上；媒体失败 502 `media_error` |
+| POST | `/api/studio/briefs/{brief_id}/generate` | `/run` 的旧名字，行为相同（P0 时是 501） |
+| GET | `/api/studio/assets?brief_id=xx` | 某张工单的素材列表；缺 `brief_id` 400 `missing_brief_id` |
+| POST | `/api/studio/assets/{asset_id}/review` | 重跑质检，body `{must_fix?}`；返回 `{asset, review, verdict, score}` |
+| POST | `/api/studio/assets/{asset_id}/accept` | 采纳：生成 `swap_creative` 待审动作；body `{reason?}`；非图片素材 400 `invalid_asset` |
+| GET | `/api/studio/providers` | 可用生图通道与不可用原因（`local` 可用、`dashscope` 未接入） |
+| POST | `/api/studio/briefs/{id}/copy` | 出文案，body `{asset_id?, use_llm?}`；返回 `{copy, asset}`，`copy.source` 为 `rules-v1` 或 `llm` |
+| POST | `/api/studio/briefs/{id}/listings` | 组装上架草稿，body `{asset_id?, price?, stock?, title?, description?, bullets?}`；201；合规不过 **422** `compliance_failed`（带 `report` 与 `draft`） |
+| GET | `/api/studio/listings?status=&limit=&offset=` | 上架草稿列表（含 `total` / `has_more`） |
+| GET | `/api/studio/listings/{listing_id}` | 草稿详情（含 `compliance` 报告）；404 `listing_not_found` |
+| PATCH | `/api/studio/listings/{listing_id}` | 改状态，body `{"status":"draft|ready|exported"}` |
+| POST | `/api/studio/listings/{listing_id}/recheck` | 改完文案后重跑合规 |
+| GET | `/api/studio/listings/{listing_id}/export.csv` | 导出 CSV（`text/csv`，带 BOM）；导出后状态置 `exported` |
+| GET | `/api/studio/assets/{id}/file` | 取生成图（`image/png`，只允许读 `data/studio/` 下文件） |
+| GET | `/api/studio/kb/docs?limit=&offset=` | 知识库资料列表（含 `total` / `has_more` 与 `stats{docs,chunks,chars}`） |
+| POST | `/api/studio/kb/docs` | 上传资料（multipart：`file`、`title`）；201；400 `kb_rejected`（格式 / 大小 / 扫描件） |
+| POST | `/api/studio/kb/url` | 抓网页入库，body `{url, title}`；201；400 `kb_rejected` |
+| GET | `/api/studio/kb/docs/{doc_id}` | 资料详情（含全部切块）；404 `doc_not_found` |
+| DELETE | `/api/studio/kb/docs/{doc_id}` | 删除资料（连带切块） |
+| POST | `/api/studio/kb/ask` | 带引用问答，body `{question, evidence_ids?}` → `{status, answer, citations[]}` |
+
+建工单的返回：
+
+```json
+{"brief_id": "brf_559122a68123", "sku_id": "SKU0292", "status": "draft",
+ "ready": {"brief": true, "image": true, "copy": false, "listing": false, "kb": false},
+ "note": "工单已建；用 POST /api/studio/briefs/{id}/run 跑生成链"}
+```
+
+分析域调 Studio 不经过 HTTP，而是 `app.studio.ports` 的三个函数（`request_creative` /
+`creative_result` / `answer_with_evidence`）；这条边界由 `tests/test_domain_boundaries.py`
+用 AST 扫描 import 强制。
+
+## 11. 错误码
 
 | 码 | HTTP | 含义 |
 |---|---|---|
@@ -239,7 +372,7 @@ curl -b cookie.txt -X POST http://127.0.0.1:8000/api/ingest/preview \
 | `vision_unavailable` | 503 | 视觉依赖不可用（无 key 且未装本地栈） |
 | `invalid_ingest_file` | 400 | 文件太大 / 扩展名不支持 |
 
-## 11. 最小可用调用序列
+## 12. 最小可用调用序列
 
 ```bash
 BASE=http://127.0.0.1:8000

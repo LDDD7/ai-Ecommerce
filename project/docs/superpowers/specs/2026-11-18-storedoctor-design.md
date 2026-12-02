@@ -1541,6 +1541,19 @@ python -m tools.load_test --suite mixed --concurrency 30 --requests 240 --json -
 启发式搞反了，所以别名表补齐了「人数」写法，并用 `test_detect_douyin_traffic_and_keeps_direction`
 锁住方向。
 
+### 26.4.1 映射模板：一次识别、长期复用
+
+识别只解决「第一次」，同一平台每月导出的表头基本不变，所以允许把识别结果存下来：
+
+- 表 `ingest_template(template_id, name, dataset, mapping_json, headers_json, created_by, created_at, updated_at)`，
+  `UNIQUE(dataset, name)`——同数据集同名覆盖，不同数据集可同名。
+- 存的是**表头快照**而不是列序号：文件列顺序变了也能用，`apply()` 按表头名匹配，
+  对末尾空格、全角括号、大小写都做归一化。
+- 预览时按 Jaccard 相似度推荐模板（`MIN_SCORE=0.5`）；**映射优先级：界面手改 > 选中模板 > 自动识别**。
+- 模板与当前数据集不一致时直接 400（「这个模板是给「订单」用的，和当前识别的「商品」不一致」），
+  不做「尽力而为」——错映射入库比不入库危险。
+- 模板只存映射，不存数据、不存凭证；导入权限仍是 owner（§27.4）。
+
 ### 26.5 质量闸（四条硬规则）
 
 `app/ingest/quality.py`，任一硬规则不满足即 `reject`：
@@ -1594,10 +1607,13 @@ python -m tools.load_test --suite mixed --concurrency 30 --requests 240 --json -
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/ingest/schema` | 四个数据集、字段、别名、能算出的指标、可接受的扩展名 |
-| POST | `/api/ingest/preview` | multipart：`file` + 可选 `dataset` / `mapping`(JSON)；返回识别结果、映射建议、质量报告、预览 token |
+| POST | `/api/ingest/preview` | multipart：`file` + 可选 `dataset` / `mapping`(JSON) / `template_id`；返回识别结果、映射建议、推荐模板、质量报告、预览 token |
 | POST | `/api/ingest/commit` | `{token, allow_warn, confirm_changes}`；写库并返回新增/变更/无变化、样例差异、是否可撤销、备份路径、最新能力清单；有变更未确认 → 409 `changes_need_confirm` |
 | POST | `/api/ingest/undo` | `{run_id}`；撤销批次（删除新增、恢复改前值）→ 200；已撤销 → 409；未知批次 → 404 |
 | GET | `/api/ingest/runs` | 最近批次（含 `changed/unchanged/status`） |
+| GET | `/api/ingest/templates` | 已保存的映射模板（可按 `dataset` 过滤） |
+| POST | `/api/ingest/templates` | `{name, dataset, mapping, headers}`；同数据集同名覆盖，返回 `created` |
+| DELETE | `/api/ingest/templates/{template_id}` | 删除模板；不存在 → 404 `template_not_found` |
 | GET | `/api/ingest/capabilities` | 已有数据集与缺失指标 |
 
 预览产物落在 `.tmp/ingest/previews/<token>.json`（+ 原文件副本），提交只认 token，
@@ -1607,6 +1623,7 @@ python -m tools.load_test --suite mixed --concurrency 30 --requests 240 --json -
 
 - 顶部是「当前数据」：七个数据集各一行，有数据显行数、没有显「缺」，并列出因缺数据算不出的指标。
 - 中间：选文件 → 自动识别 → 映射表（规范字段 / 对应列 / 把握百分比；必填标红）→ 改一个列就重算报告。
+- 映射区上方是「已保存映射」chips（按当前数据集过滤）：选一个就用它重跑预览；识别满意时点「保存这份映射」，下次同平台导出直接选，不用再逐列确认。
 - 质量报告：可入库 / 跳过 / 重复率 / 金额验算 / 日期范围 / 断档，`reject` 时按钮禁用。
 - 底部：最近导入批次（时间、类型、文件、行数、新增/变更/无变化、结果、撤销）。
   有变更行时先弹差异面板（行键 + 字段「前值 → 后值」），确认后才写入；
@@ -1621,6 +1638,7 @@ python -m tools.load_test --suite mixed --concurrency 30 --requests 240 --json -
 | 缺 `pay_amount` 的文件 | 预览阶段即 400，提示「缺少必需字段：实付金额」 |
 | 坏行（订单号为空） | 跳过并计入 `rows_bad`，报告给出「第 N 行：订单号为空」 |
 | HTTP 端到端（预览 → 提交 → 能力清单 → 批次） | 15 行 1.2s，诊断接口不受影响（4 张卡） |
+| 映射模板（真机）：自动识别 → 存模板 → 用模板复跑 | `suggest` 命中「淘宝订单导出」；模板复跑的映射与首次识别完全一致，`verdict=pass`；用错数据集 → 400 |
 
 ### 26.10 诚实边界
 
@@ -1629,6 +1647,27 @@ python -m tools.load_test --suite mixed --concurrency 30 --requests 240 --json -
 3. 识别是别名 + 启发式，没有训练分类器；遇到完全陌生的表头仍然需要人工逐列确认。
 4. 只做「增量 upsert」，不做删除同步：商家删掉历史订单，我们这边不会跟着删（需要时用回滚到备份）。
 5. 多店（同实例多店铺）未做，`store_id` 先固定 `store_001`。
+
+### 26.11 数据体检：把「够不够用」说成人话
+
+导完数据后商家要判断「能不能开始用」。接口 `GET /api/ingest/health`（登录可见，只读）返回四块：
+
+| 块 | 字段 | 说明 |
+|---|---|---|
+| 摘要 | `score` / `grade` / `notes` | 健康分 0~100 与四级；`notes` 是人话结论 |
+| 数据集 | `datasets[]`：`rows` / `span` / `gap_days` / `stale_days` / `last_run` / `status` / `problems` | 逐份数据的覆盖、断档、新鲜度与最近批次 |
+| 指标 | `metrics.ready[]` / `missing[]` / `ready_count` / `total` | 24 个指标哪些算得出来 |
+| 根因 | `root_causes[]`：`code` / `name` / `needs` / `ready` / `missing` | 10 个根因哪些判得了，以及缺哪个指标 |
+
+口径（`app/ingest/health.py` 常量，改这里就是改口径）：
+
+- 覆盖 70 分：7 个数据集按 `MIN_ROWS`（订单 100 / 流量 100 / 退款 20 / 商品 10 / 评价 20 / 库存 100 / 投放 20）判及格，均分。
+- 断档 15 分：`GAP_TOLERANCE=2`，即连续 3 天以上没数据才算断档，按断档天数线性扣。
+- 新鲜度 15 分：`STALE_DAYS=30`，超期只扣分 + 提示，不判失败。
+- 根因可用性复用 `diagnose/hypothesis.py` 的指标依赖，不另写一套规则；促销类根因（R7）另需 `promo_days > 0`。
+- 退货/评价表可能出现「未来日期」（售后单、追评），`stale_days` 一律 `max(0, …)`。
+
+前端放在「数据导入」页顶部，不新增导航项：三行汇总 + 7 行明细 + 问题清单。演示库实测 100 分 / A / 指标 24 of 24 / 根因 10 of 10 / 促销日 50 天；删掉 `fact_traffic_daily` 后分数下降、R7 与 R8 标为不可用。
 
 ## 27. 登录鉴权（账号 / 角色 / 会话）
 
@@ -1787,3 +1826,626 @@ promo_calendar(promo_id PK, name, kind, start_dt, end_dt, note, created_at)
 3. 跨午夜的促销（比如 12-31 20:00 到 01-01 02:00）只能按整天算。
 4. 同一天被两段覆盖时，取「先开始的那段」名称；不报冲突（真实大促常有重叠）。
 5. 没有节假日自动推荐、没有平台促销数据回填（那需要平台授权，见 §21）。
+
+## 29. 平台直连（L2：配置驱动）
+
+### 29.1 为什么做
+
+§26 的文件导入解决了「任何平台都能进」，但商家每个月仍要手工导一次；平台适配如果靠写代码，接第 5 个平台就等于再写一遍签名、翻页和字段映射。这一节做的是**配置驱动**：新增一个平台 = 一份 YAML，不改 Python。
+
+### 29.2 三层策略（与 §26 的关系）
+
+| 层 | 做什么 | 覆盖 | 状态 |
+|---|---|---|---|
+| L1 文件导入 | 任意平台的导出文件，canonical + 映射模板 | 全部平台 | 已交付（§26） |
+| L2 配置驱动 HTTP 采集 | 有开放 API 的平台，只读拉取 | Shopify / WooCommerce | 本节 |
+| L3 专用代码适配器 | 淘宝 TOP 签名、京东 RSA、抖店授权 | 需 ISV 资质 | 未做 |
+
+三层写的是同一套 canonical 四数据集、同一套质量闸与幂等入库——直连只是「换一个数据来源」，下游零改动。
+
+### 29.3 配置结构（`app/ingest/remote/profiles/*.yaml`）
+
+```yaml
+id: shopify
+label: Shopify
+base_url: "https://{shop}"
+vars:    [{name: shop, label: 店铺域名, required: true}]
+secrets: [{name: access_token, label: Admin API token}]
+datasets:
+  orders:
+    path: /admin/api/2024-10/orders.json
+    auth: {type: header, name: X-Shopify-Access-Token, secret: access_token}
+    items_path: orders
+    params: {status: any}
+    pagination: {type: link}
+    time_filter: {param: created_at_min, until_param: created_at_max}
+    explode: {path: line_items, max_items: 200}
+    fields:
+      order_id: {format: "{parent.id}-{item.sku}", fallback_format: "{parent.id}-{item.variant_id}"}
+      dt: {from: parent.created_at, type: date}
+      sku_id: {from: item.sku}
+      qty: {from: item.quantity, type: int}
+      unit_price: {from: item.price, type: money}
+      pay_amount: {from: parent.subtotal_price, type: money}
+      discount: {from: parent.total_discounts, type: money}
+```
+
+校验规则（坏配置在启动/加载时就报，不等到拉数据才炸）：`auth.secret` 必须在 `secrets` 里声明；`pagination.type ∈ {none, page, offset, cursor, link}`；`fields` 的键必须是 canonical 字段；`explode` 表示一单多行（订单 × 明细）。
+
+### 29.4 采集（`client.py`）
+
+- 四种翻页：`page`（页码 + 每页条数）、`offset`、`cursor`（从响应里取 `next_cursor`）、`link`（`Link: rel="next"`）。
+- 重试：只对 429 / 5xx / 超时重试 2 次（退避 0.4s、0.8s）；4xx 直接失败并带远端返回的前 200 字。
+- 停止原因写进 `FetchMeta.stopped`：`single_page` / `short_page` / `no_cursor` / `no_next_link` / `empty` / `max_pages`。
+- 上限：单次 `MAX_ROWS=20_000`、`max_pages=20`；界面「试拉」默认只拉 1 页。
+
+### 29.5 字段映射（`transform.py`）
+
+点路径 + `item.` / `parent.` 前缀；`format` 组合键（`fallback_format` 兜底）；`from` 传列表取首个非空；`type` 支持 `str/date/money/int/bool`；`default` 与 `scale`。日期接受 ISO、带 `Z`、秒/毫秒时间戳与 `%Y-%m-%d %H:%M:%S`。
+
+### 29.6 密钥与变量
+
+- 表 `ingest_secret(profile_id, name, value, updated_at)` 与 `ingest_profile_var(profile_id, name, value)`：密钥只回掩码（`shpa…_123`），留空 = 删除，接口永远不回原值。
+- 变量（店铺域名）可明文；解析顺序：本次请求入参 > 表里存的值 > 报错。
+- 未配置时不发请求，一次性报「还没配置：店铺域名、access_token」。
+
+### 29.7 接口（4 个）
+
+| 方法 | 路径 | 角色 | 说明 |
+|---|---|---|---|
+| GET | `/api/ingest/profiles` | 登录 | 平台列表、支持的数据集、缺什么 |
+| GET | `/api/ingest/profiles/{id}` | 登录 | 单个平台的配置与就绪状态 |
+| PUT | `/api/ingest/profiles/{id}/config` | owner | `{vars?, secrets?}`；空串 = 删除 |
+| POST | `/api/ingest/pull` | owner | `{profile_id, dataset?, dry_run?}`；默认只预览 |
+
+错误映射：`missing_profile` / `invalid_profile` / `missing_secret` / `pull_failed` → 400，`remote_error` → 502。
+
+### 29.8 界面
+
+「数据导入」页新增「平台直连」区块：平台卡片显示「可连接 / 缺什么」，展开后填域名与密钥 → 保存配置 → 试拉（不写库，显示条数/行数/页数/耗时/丢弃原因/前 3 行映射）→ 确认写入。写入结果与文件导入一样出现在「最近导入」，可撤销。
+
+### 29.9 实测（2026-11-25）
+
+| 场景 | 结果 |
+|---|---|
+| Shopify header 鉴权 + Link 翻页 | 2 页 2 条，`stopped=no_next_link`，token 正确注入 |
+| WooCommerce query 双密钥 + page 翻页 | 3 条，`stopped=short_page` |
+| 一单两 SKU | 拆成 2 行，`order_id` 为 `{父单}-{sku}` |
+| 连续两次写入 | 第二次 `inserted=0 / updated=0 / unchanged=2` |
+| 缺密钥 | 请求前抛 `MissingSecret`，HTTP 400 `missing_secret` |
+| 远端不可达 | 502 `remote_error`，2 次重试约 20s 内返回 |
+| 未知平台 | 400 `invalid_profile` |
+| 配置读写 | 保存后 `ready=true`、掩码 `shpa…_123`；清空后 `ready=false` |
+| 测试 | `tests/test_ingest_remote.py` 16 项，全离线 |
+
+### 29.10 诚实边界
+
+1. **只读**：不写回平台（改价、改库存仍走 CSV 或人工后台）。
+2. 只做了 Shopify 与 WooCommerce 两份配置；淘宝、京东、抖店需要 ISV 资质与签名代码（L3，未做），先用文件导入。
+3. 没有全局令牌桶：靠 429 重试 2 次，大批量可能被平台限流。
+4. 增量依赖平台支持 `since/until` 时间过滤；不支持的只能分页全量拉。
+5. 密钥明文存 SQLite（本地单机场景）；若要多用户/异地部署，需要先做加密（与 §27 的边界一致）。
+
+## 30. 生产域 Studio（P0–P3）
+
+### 30.1 为什么要把两域分开
+
+分析域解决「哪里出了问题」，但商家的下一步是「那我该上什么图、写什么文案」。把这两件事
+混在一个模块里，最先坏掉的不是功能，而是**可替换性**：想换生图供应商要动诊断代码，想拆库
+要动所有 import。
+
+所以从 P0 就定死两条结构规则，并用测试守着（见 30.2）：
+
+### 30.2 两域边界
+
+| 方向 | 允许 | 禁止 |
+|---|---|---|
+| 分析域 → Studio | `from app.studio import ports`；`from app.studio.ports import ...` | import `app.studio.store` / `app.studio.api` / `app.studio.schema` |
+| Studio → 分析域 | 只允许 kernel：`core` / `data` / `metrics` / `ingest` / `vision` | import `diagnose` / `orchestrator` / `actions` / `query` / `playbook` / `retrieval` / `creative` / `insights` / `eval` / `api` |
+
+唯一例外是 `app/main.py`（组合根，需要挂 `/api/studio/*` 路由）。
+
+`tests/test_domain_boundaries.py` 用 `ast` 解析全仓 `app/**.py` 的 import：
+
+- `test_analysis_side_only_uses_ports`：分析域这一侧；
+- `test_studio_does_not_import_analysis_packages`：Studio 这一侧；
+- `test_scan_is_not_vacuous`：扫到的文件数与 `app.*` 导入条数下限，防止路径写错导致假绿；
+- `test_rule_engine_flags_known_bad_imports`：规则引擎自检——真违规必须报、合法写法不能误报。
+
+### 30.3 六张表
+
+`studio_brief` / `studio_asset` / `studio_review` / `studio_listing` / `kb_doc` / `kb_chunk`，
+字段与约束见 `docs/data-model.md`。三条设计取舍：
+
+1. **全部带 `studio_` / `kb_` 前缀**：现有 26 张表属于分析域，不掺进来；将来拆库只搬这六张。
+2. **父表删除级联**：素材、质检、草稿都挂 `ON DELETE CASCADE`，工单删了不留孤儿。
+3. **知识库按 `sha256` 去重**：同一份文件重复上传返回原记录，不重复切块（P3 省一次向量化）。
+
+### 30.4 三个跨域口（`app/studio/ports.py`）
+
+| 函数 | 语义 | P0 行为 |
+|---|---|---|
+| `request_creative(brief, *, db_path=None, actor="system")` | 分析域说「SKU0292 缺尺码表，出一版主图」→ 建工单 | 只建工单，返回 `{brief_id, status, ready, note}` |
+| `creative_result(asset_id, *, db_path=None)` | 回来取结果：图在哪、质检过没过、能不能用 | 能查已存在素材；无素材抛 `LookupError`（路由层转 404） |
+| `answer_with_evidence(question, *, evidence_ids=None, db_path=None)` | 带诊断证据的问答，只能基于给定证据作答 | 返回 `status="unavailable"`（不抛异常，分析域好降级） |
+
+`READY` 字典是能力的唯一真相：`{brief: True, image: False, copy: False, listing: False, kb: False}`，
+`/api/studio/health` 与建工单返回的都是它。**不撒谎**——没做的能力明确 `false`。
+
+### 30.5 接口（P0 七个；P1 新增五个；P2 新增八个；P3 新增四个）
+
+| 方法 | 路径 | 权限 | P0 行为 |
+|---|---|---|---|
+| GET | `/api/studio/health` | 登录 | `phase=P0` + `ready` + 六表计数 |
+| POST | `/api/studio/briefs` | 店长+ | 建工单，201；`sku_id` 不合法 400 |
+| GET | `/api/studio/briefs?limit=20` | 登录 | 列表 |
+| GET | `/api/studio/briefs/{id}` | 登录 | 详情；没有 404 `brief_not_found` |
+| GET | `/api/studio/assets/{id}` | 登录 | `{asset, reviews, verdict, usable}`；没有 404 `asset_not_found` |
+| POST | `/api/studio/briefs/{id}/generate` | 店长+ | P0 为 **501**；P1 起等价 `/run` |
+| GET | `/api/studio/kb/docs` | 登录 | 文档列表（P0 通常空） |
+| POST | `/api/studio/kb/ask` | 登录 | **501** `not_ready`（phase `P3`） |
+
+### 30.6 P0 实测
+
+| 项 | 结果 |
+|---|---|
+| 建表 | 六张表齐；`ensure_schema` 幂等，二次调用不报错不多表 |
+| 工单 | 建 → 列表 1 → 详情中文正常 → 非法状态抛 `ValueError` |
+| 外键 | 给不存在的 `brief_id` 加素材抛 `sqlite3.IntegrityError` |
+| 素材与质检 | 质检 `pass` / `score=0.91` 可读回；`verdict` 乱写被拒 |
+| 知识库 | 同 sha256 二次上传返回原 `doc_id`，`size_bytes` 不被覆盖 |
+| 跨域口 | `request_creative` 缺 `sku_id`/`goal` 抛 `ValueError`；`creative_result` 未知素材抛 `LookupError`；问答 `unavailable` |
+| 接口 | health 200、建工单 201、列表/详情 200、generate 501、kb ask 501、未知素材 404、`sku_id=0292` 400 |
+| 测试 | `tests/test_studio_p0.py` 13 项 + `tests/test_domain_boundaries.py` 5 项；全量 **690 passed**；`tools.check_all --full` 7/7 |
+
+### 30.7 分期
+
+| 阶段 | 内容 | 工期 |
+|---|---|---|
+| **P0（已完成 11-25）** | 目录、六表、`store`、`ports`、7 个接口、边界测试 | 1 天 |
+| **P1（已完成 11-26）** | 需求归一化 → 规则规划 → 本地生图 → 质检 → 采纳进审批 | 2 天 |
+| **P2（已完成 11-26）** | 文案 + 合规检查 + 上架草稿（CSV 导出） | 1.5 天 |
+| **P3（已完成 11-26）** | 知识库：8 类来源解析 + 切块 + 关键词检索 + 带引用问答 + 前端页 | 2.5 天 |
+
+### 30.8 诚实边界
+
+1. **P1 只生成「示意级」素材**：本地 PIL 画的是形状 + 文案 + 尺码表，不是摄影级图片；要真图必须接百炼（M2）或人工。`kb/ask` 仍 501，不做「返回假答案」这种演示。
+2. **没有前端**：八视图不变，Studio 目前只有接口（P1 起加「内容生产」导航组）。
+3. **没有权限细分**：建工单给到店长及以上，`staff` 只能看；更细的「谁能改文案」留到 P2。
+4. **知识库只是表**：`kb_doc` / `kb_chunk` 建好但没有任何解析器，`kb/ask` 不返回内容。
+5. **两域同库**：现在共用一个 `store.db`；拆库的条件是「Studio 要独立扩容或独立部署」。
+
+
+### 30.9 P1 生成链（已完成）
+
+| 步 | 做什么 | 关键约束 |
+|---|---|---|
+| 1 requirement | `parse_brief`：把 `constraints.must_fix` / `issues` 归一成问题码元组，`size` 夹到 400–1600，按 goal 判角度（主图 / 转化 / 焕新） | 纯函数，不查库 |
+| 2 planner | 规则 `FIX_RULES`：`NO_SIZE_CHART` → 补尺码表 + 文案写尺码；`TEXT_HEAVY` → 最多 2 行、占比 ≤12%；`PLAIN_WHITE` → 按款式换场景；`NO_MODEL` → 加「模特上身」；`WATERMARK` → 关水印；`COLLAGE` → 改单张实拍 | 同一工单两次运行结果完全一致（无模型参与） |
+| 3 image | `LocalProvider`：渐变背景 + 场景地标 + 连衣裙人物 + 左侧文字块（字号 72→26 迭代，直到放得下且不超预算）+ 右上角尺码表（S/M/L/XL） | 800×800；`meta` 是**渲染时量出来的**（`text_coverage` / `has_size_chart` / `has_watermark` / `has_model` / `scene` / `width`） |
+| 4 review | 四项加权：尺寸 0.10、文字占比 0.25、必改项 0.45、水印 0.20；问题码复用 `app.vision.schema.derive_flags` | `verdict`：有 fail 即 fail；≥0.85 且无额外发现为 pass；<0.60 fail |
+| 5 accept | 写 `studio_asset.status=accepted`、工单 `ready`，并由注入的动作工厂建一条 `swap_creative`（`creative_id=asset_id`、`image_path`、`reason`） | Studio 不 import 分析域；工厂缺省直接报错，不静默跳过 |
+
+**接口**（新增 5 个）：`POST /briefs/{id}/run`、`POST /briefs/{id}/generate`（别名）、
+`GET /assets?brief_id=`、`POST /assets/{id}/review`、`POST /assets/{id}/accept`、`GET /providers`；
+`GET /studio/health` 由 `phase=P0` 改为 `P1`、`ready.image=true`。
+
+### 30.10 P1 实测
+
+| 项 | 结果 |
+|---|---|
+| 本地出图 | 800×800 PNG，约 27 KB；文字占比 10.0%（预算 12%）；尺码表/人物/场景均在 |
+| 确定性 | 同一 `ImageSpec` 两次渲染 sha256 相同 |
+| 规划 | `must_fix=[NO_SIZE_CHART, TEXT_HEAVY]` → 文案「尺码 S-XXL / 甜美显瘦」、占比 0.12、尺码表开、场景「居家」 |
+| 质检 | 该素材 `verdict=pass`、`score=1.0`、findings 空；缺尺码表时 fail 且指出「要求修改的「缺尺码表」仍然存在」 |
+| 端到端 | 真机 `/run` **126ms**（含出图 + 质检 + 落库） |
+| 采纳 | 生成 `act_9383099dce05`（`swap_creative`，risk 1「需人审」，`baseline.price=291.0`）；工单 `ready`、素材 `accepted` |
+| 测试 | `tests/test_studio_p1.py` 18 项；全量 **708 passed**；`check_all --full` 7/7；`tsc` 0；`ui_check` 0 缺失 |
+
+### 30.11 P1 的取舍
+
+1. **规划不用模型**：输入本来结构化，规则可 100% 覆盖且可复现；模型只留到 P2 写文案。
+2. **质检用「量出来的值」而不是 provider 自报**：否则会出现「模型说修好了、图里其实没修」。
+3. **问题码复用 `derive_flags`**：让「诊断说哪里有毛病」和「质检说修没修好」用同一套判定。
+4. **采纳必须经过动作工厂**：宁可报「动作工厂还没注册」，也不静默成功——静默失败会让人以为已在审批队列里。
+5. **图片存 `data/studio/<brief_id>/`**：与诊断用的 `data/images` 分开，避免生成的图被素材诊断当成「店铺现有主图」。
+
+### 30.12 P1 之后的诚实边界
+
+- **画风是示意级**：形状 + 文案 + 尺码表，不是摄影图；真实可用图需要百炼（M2）或人工。
+- **只有主图**：不做详情页长图、不做视频（用户明确「先不要短视频」）。
+- **中文文案靠规则拼**：没有语气/卖点多样性，P2 接模型后会好一些。
+- **没有前端**：接口已通，Studio 的「内容生产」导航组随 P2 一起做。
+- **质检没有「好看」判断**：只查可量化的四项（尺寸/文字/必改/水印），审美不在范围内。
+
+
+### 30.13 P2 文案 + 合规 + 上架草稿（已完成）
+
+三段：
+
+1. **文案**（gents/copy.py）：规则稿先出成品（标题 ≤60 字 = 款式 + 卖点 + 面料 + 颜色；
+   卖点 3~5 条，含尺码 / 价格行；描述三段；关键词 5~8 个）。有 key 时再让模型润色，
+   模型输出必须过三道闸（字段齐全、长度上限、无绝对化词），任何一条不过就**整段回退规则稿**——
+   文案是上架必需品，不能因为模型抖一下就交不出来。
+2. **合规**（gents/compliance.py）：九条正则规则 + 长度 / 图片检查。
+   - fail（会拦）：绝对化用语、医疗功效、站外联系方式与链接、标题超长、无主图、主图带水印、
+     要求补尺码表但图里没有；
+   - warn（只提醒）：描述过长、关键词太少、没填价格、主图文字占比 >35%、价格承诺、品牌风险；
+   - score = 1 − 0.35×fail − 0.10×warn；lockers 按**错误码**去重（「全网最低」同时命中
+     绝对化与价格承诺时，商家只需要看到一条）。
+3. **上架草稿**（service.create_listing）：图 + 文案 + 售价 / 库存 → studio_listing 一行。
+   合规 fail 时抛 ComplianceError，**不落库**（接口 422 带完整报告），避免「脏草稿」流传出去。
+   export_listing_csv 输出带 BOM 的单行 CSV（Excel 双击不乱码），导出后状态置 exported。
+
+### 30.14 P2 实测
+
+| 步骤 | 结果 |
+|---|---|
+| 建单 SKU0292（补尺码表 + 文字别太多） | 201 rf_e0eae0624d33 |
+| 跑生成链 | 200，	ext_coverage=0.1001、has_size_chart=true、has_watermark=false，质检 warn（还注意到「纯白底无场景」，不扣分） |
+| 出文案 | 200，标题「甜美连衣裙 显瘦收腰 真丝 橄榄绿」，5 条卖点，6 个关键词 |
+| 用「全网最低价连衣裙」建草稿 | **422** compliance_failed，lockers=[EXTREME_WORD] |
+| 正常建草稿（¥299 / 库存 120） | **201**，合规 pass，状态 draft |
+| 导出 CSV | 200 	ext/csv，首字节 \ufeff，导出后状态 exported |
+| 生成图预览 | GET /api/studio/assets/{id}/file 200 image/png 28KB |
+
+### 30.15 P2 的取舍
+
+1. **规则拦、模型不拦**：合规是确定性的，交给正则；模型只负责「写得好看」，不参与判定。
+2. **文案失败不回退成空**：先有规则稿，模型再润色；模型挂了只是「没那么好看」。
+3. **不合规不落库**：422 而不是「先存草稿再提示」——脏数据一旦进表，后面很容易被误导出。
+4. **CSV 只做一行一商品**：多商品批量上架涉及平台各自的模板，放到 P3 之后再说。
+
+### 30.16 P2 之后的诚实边界
+
+- **合规规则是「常见驳回原因」的子集**：平台词库每周都在变，这里只有九类，且不做上下文判断
+  （「最好」在「最好卖」里也会被拦，属于宁可误伤）。
+- **没有平台写入**：CSV 是给人下载后手工上传的，不调任何平台的上架接口。
+- **文案不懂商品细节**：只用了 dim_sku 的款式 / 面料 / 颜色 / 价格，没有详情页长文与买家评论。
+- **前端只做一个工作台页**：素材库、批量导出、草稿对比还没做。
+
+### 30.17 P3 知识库（已完成）
+
+| 步 | 做什么 | 关键约束 |
+|---|---|---|
+| 1 读文件 | `kb/extract.py`：md / txt / html（bs4+lxml）/ pdf（pypdf）/ docx（python-docx）/ csv / xlsx（openpyxl）/ URL（httpx，只收 html 与 pdf） | 10MB、PDF 200 页、URL 10s/5MB；扫描件与加密 PDF 明确报错；不返回空文档 |
+| 2 切块 | `kb/chunk.py`：按空行分段，段内按句切，装成 400 字块、80 字重叠；小于 30 字的碎块并回上一块 | 纯函数，可单测 |
+| 3 入库 | `sha256` 去重（同一文件再传返回原文档）；`replace_kb_chunks` 保证重跑不重复；`status=ready` | 文档表 `kb_doc`、块表 `kb_chunk` |
+| 4 检索 | 问题 → 中文二字边 + 英文整词 → 全表子串计数，按 `idf` 加权、标题命中 ×2，取前 4 块 | **不用 FTS5**：两字词在 trigram 索引上查不出来（`retrieval/fts.py` 踩过），知识库只有几十份文档，全表扫更快更准 |
+| 5 回答 | 规则：每块挑命中词最多的一句，拼「《标题》里提到：…」+ 引用；有 key 时模型润色，**只接受落在检索块上的引用**，编造编号整段丢弃并回退摘句；检索不到返回 `not_found`，不猜 | 答案 ≤600 字；引用带 `doc_id/chunk_id/ordinal/score` |
+
+### 30.18 P3 实测
+
+| 项 | 结果 |
+|---|---|
+| 解析 | md / txt / html / docx / csv / xlsx / 文本 PDF 全部通过；扫描件 PDF、加密 PDF、超 10MB、`.pptx` 均 400 `kb_rejected` |
+| 切块 | 400 字块、80 字重叠；短文本单块；参数非法抛 `ValueError` |
+| 去重 | 同一文件二次上传 `created=false`，库内仍 1 份 |
+| 问答 | 「尺码怎么选」命中《尺码与版型说明》，引用是「本款连衣裙微收腰…建议按胸围选码」；「发票怎么开」返回 `not_found`；「胸围」两字查询可命中（回归用例） |
+| 模型 | FakeLLM 正常 / 引用编号不存在 / 抛异常三种路径都覆盖：前两者分别走 llm 与规则，异常记 `note` 后回退 |
+| 接口 | 上传 201、列表 200（含 `stats`）、详情 200、删除 200、再查 404、空问题 400 `invalid_request` |
+| 前端 | `tsc` 0、`ui_check` 0 缺失；「内容生产 → 知识库」页含上传 / 抓网页 / 问一问 / 资料清单 |
+| 测试 | `tests/test_studio_kb.py` 29 项；全量 **760 passed**（36.5s）；`check_all --full` 7/7 |
+| 真机冒烟 | 10 项 PASS：`phase=P3`、上传两份、重复上传复用、问答 `source=llm` 带 [1]、`not_found`、删除 |
+
+### 30.19 P3 的取舍
+
+1. **关键词 + 摘句，而不是向量检索**：商家知识库通常几十份文档，关键词召回足够；更重要的是引用能精确到「哪一句」，商家可以核对。向量召回要带 bge-m3（约 500MB）与 embedding 迁移，对单机交付是负担。
+2. **不用 FTS5 而是全表扫**：中文两字词在 trigram 表上查不出来（这条坑在检索层已经踩过），全表子串计数在几十份文档的规模上更快，也不会出现「索引没更新导致检索不到」。
+3. **`status=ready` 同步写**：解析在请求里做完（最慢的 PDF 也在秒级），不引入任务队列；代价是超大 PDF 会占住一个请求。
+4. **模型只做润色**：`used` 里的编号必须存在于本次检索结果，否则整段丢弃——宁可回到摘句，也不让模型编造出处。
+
+### 30.20 P3 之后的诚实边界
+
+1. **不做 OCR**：扫描件明确报错；需要 OCR 时先自己转文字再上传。
+2. **不做增量更新**：同一文件改动后重新上传会整份重切（sha256 变了就是新文档）。
+3. **不执行 JS**：网页只抓静态 HTML，SPA 页面抓不到内容。
+4. **不做权限细分**：登录用户都能问；上传与删除要店长。
+5. **不做跨文档推理**：答案来自单块摘句或模型改写，不做「三份政策交叉比对」。
+
+## 31. 诊断硬门槛与 180 天回测（2026-11-30）
+
+### 31.1 为什么加这一层
+
+原来的诊断层只有「统计显著 + 证据齐全」，没有「结论是否立得住」的硬约束：
+R7 只要指标跌就能报「大促透支」（哪怕当月没有促销）、R8 能拿详情页 UV 当竞争证据、
+低置信度卡也照样进版面。171 天 walk-forward 回测显示，这些加在一起把卡片精度压到 21%。
+
+### 31.2 四层门槛（`app/diagnose/guard.py`）
+
+| 层 | 规则 | 常量 |
+|---|---|---|
+| 硬门槛 | R7 要求近 10 天 ≥3 天促销；R6 的 SKU 卡要求近 7 天 ≥30 条评价 | `PROMO_LOOKBACK_DAYS=10`、`PROMO_MIN_DAYS=3`、`R6_MIN_REVIEWS=30` |
+| 主证据 | R8 必须有曝光证据且跌幅 ≥20%；R3 断货率 ≥30%；R4 退货率 ≥15% 或退款率 ≥50%；R5 必须有 roi 证据；R2 必须有点击率证据 | `PRIMARY_MIN_MOVE`、`PRIMARY_MIN_MOVE_REFUND` |
+| 分流 | 曝光跌幅 ≥2× 点击率跌幅 → R8；反之 → R2 | `RECLASSIFY_RATIO=2.0`、`RECLASSIFY_MIN_MOVE=0.15` |
+| 出卡置信度 | R4 ≥0.45、R8 ≥0.45、R7 ≥0.50、R10 ≥0.60、其余 ≥0.58（对 Critic/复审后的最终置信度生效；兜底卡同样受此约束） | `MIN_CONFIDENCE`、`MIN_CONFIDENCE_BY_CODE` |
+
+补充两条：
+
+- **长事件补扫**：正常检测坏点 <3 个时，用「基线错开 7 天」（`DetectConfig(gap_days=7)`）再扫一遍并入，
+  解决「持续 20 天以上的下滑把基线拖低、自己看不见自己」。
+- **`diagnosis_seen` 表**：记录每天出过的卡（`code|dim|value` → `last_as_of`），
+  给后续「新问题 / 老问题」标签用；门槛不依赖它。
+
+### 31.3 回测结果（171 天，同一窗口逐轮对照）
+
+| 版本 | 检出 | 精度 | 误报/天 |
+|---|---|---|---|
+| 起点 | 6/10 | 21% | 0.92 |
+| 硬门槛 | 6/10 | 28% | 0.74 |
+| + 补扫 + 分流 | 7/10 | 31% | 0.82 |
+| + 主证据 | 7/10 | 35% | 0.63 |
+| + 出卡置信度门槛 | 7/10 | 42% | 0.37 |
+| + R5/R2 主证据细化 + 门槛微调 | 7/10 | 51% | 0.34 |
+| + 兜底卡受门槛约束（最终） | **7/10** | **52%** | **0.26** |
+
+复现命令见 `project/docs/eval-report.md` §9。
+
+### 31.4 边界（写在明处）
+
+- **R6 在当前数据密度下检不出**：单 SKU 每周评价不到 10 条，`app/diagnose/reviews.py`
+  的「14 天累计 + 二项检验」实测 R6 命中 0/10、三天候选 0/1/0；要跨 SKU 聚合或更高频数据才谈得上。
+- **52% 已过验收线，但天花板明显**：误判集中在 R6 窗口（给 R8 ×11、给 R3 ×11、给 R4 ×6）——
+  根因是「真因检不出时，窗口里其他商品的正常波动填了版面」。R6 不解决，精度到不了 63% 以上。
+- **门槛是按合成数据网格搜索出来的**，换真实数据必须重跑回测再定阈值，不能照搬。
+- 演示日 2026-11-17 的输出从 4 张卡变成 3 张（R7 0.38 的那张被门槛拦下，同根因还有 0.58 的卡在）。
+- 兜底逻辑（卡全被撤时留一张最可疑卡）现在也受门槛约束：宁可返回空列表，也不拿一张
+  置信度 0.30 的卡充数——回测里这类兜底卡占 21% 卡量、30% 误判量。
+
+## 32. 诊断反馈、三档措辞与巡检摘要（2026-12-01）
+
+### 32.1 为什么
+
+回测算的是「对合成数据真值」的准确率（52%），但真实店铺没有 `anomaly_gt`。
+上了真实数据之后，唯一能积累的准确率来自运营在卡上点的三个按钮。这一层同时解决
+三件事：措辞分档（不再所有卡一个语气）、真实准确率（按根因看哪类老说错）、
+每日巡检（一段能贴进群里的话）。
+
+### 32.2 三档措辞
+
+`app/diagnose/feedback.py` 的 `wording(confidence)`：
+
+| 档位 | 置信度 | 标签 | 提示 |
+|---|---|---|---|
+| firm | ≥0.75 | 确定 | 证据充分、方向明确，可以直接按这个结论行动 |
+| lean | 0.55~0.75 | 倾向 | 方向大概率对，幅度或范围可能还要看两天 |
+| lead | <0.55 | 只能给方向 | 证据偏弱，建议先人工核实再动手 |
+
+阈值与出卡门槛对齐：0.58 附近刚好是「倾向」的下沿，0.75 以上回测里几乎不错。
+
+### 32.3 反馈落库
+
+表 `diagnosis_feedback(card_key, as_of, verdict, note, actor, created_at)`，
+主键 `(card_key, as_of)`——同一天重复点覆盖（改主意不算新样本）。
+`card_key = code|dim|value`，由 `guard.card_key()` 生成，卡上直接带 `card_key` 字段。
+
+### 32.4 准确率口径
+
+`summary(db_path, days=30, as_of=)`：`accuracy = correct / (correct + wrong)`，
+`unclear` 计入总数但不进分母（「说不清」不代表判错）。同时按根因分组，
+哪一类老说错一目了然。样本 <5 时只报数不给百分比（UI 侧留白）。
+
+### 32.5 巡检摘要
+
+`app/diagnose/digest.py` 的 `build(db_path, as_of, cards)`：按影响金额排序，
+`is_new` 用 `diagnosis_seen` 判断（昨天及更早出现过 = 老问题）。输出：
+
+- `counts{total, new, firm}`
+- `items[]`（card_key / code / title / scope / confidence / wording / is_new / gmv_impact）
+- `text`：第一行「YYYY-MM-DD 店铺巡检：N 个问题，其中 M 个是新的，K 个可以确定」，
+  随后每卡一行 `- [新|持续][确定|倾向|只能给方向] 标题（维度=值），置信度 0.58`，
+  最多 6 行 + 「另有 N 个问题」，末尾接人工判断次数与准确率。
+- `boundaries`：失败时 0 卡也算正常（「没有值得报的问题」）。
+
+### 32.6 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/diagnose/feedback` | 对一张卡表态；同 (card_key, as_of) 覆盖 |
+| GET | `/api/diagnose/accuracy?days=30` | 整体 + 分根因准确率 |
+| GET | `/api/diagnose/digest?as_of=` | 巡检摘要（内部跑一次诊断） |
+
+### 32.7 实测（2026-12-01）
+
+- 演示日 11-17 三张卡：`R7|style|甜美` 倾向 0.58、`R3|sku_id|SKU0292` 确定 0.83、`R3|sku_id|SKU0270` 倾向 0.71。
+- `POST /feedback` 200 → `accuracy` `{correct:1}` → `digest.counts = {total:3, new:3, firm:1}`，文本三行卡片 + 「人工判断 1 次，准确率 100%」。
+- 非法 verdict → 400 `invalid_verdict`。
+
+### 32.8 诚实边界
+
+- **自评偏差**：点按钮的人可能懒得点、或只在「明显错了」时点，准确率会偏低；
+  只有长期使用才有意义，不要拿第一周的 5 次判断当结论。
+- **没有权限约束**：任何登录用户都能改任意卡的判断（同一天覆盖），不做审计留痕之外的追溯。
+- **摘要是「现有卡」的摘要**，不重新检测；「没有值得报的问题」的日子也照常输出一行。
+- 摘要推送（企业微信等）尚未接，现在只提供文本接口。
+
+## 33. 动作效果回看（2026-12-01）
+
+### 33.1 为什么
+
+执行闭环缺最后一环：动作点了「执行」，然后呢？没有回看，就没有「这套建议到底有没有用」，
+店长也没法据此调整对系统的信任。这一节补的是「执行后 3 / 7 / 14 天，生意变了没有」。
+
+不做的事：不做归因（效果归因需要 A/B 或断点回归，本系统没有实验环境），
+只做**前后对比 + 方向判断**，并把「能不能下结论」说清楚。
+
+### 33.2 指标怎么选
+
+不另建一张映射表，直接复用动作定义里已有的 `effect_metric`
+（`app/actions/schema.py` 的 `SPECS`）：
+
+| 动作 | 目标指标 | 越低越好（方向反转） |
+|---|---|---|
+| `adjust_price` 调价 | `cvr` 转化率 | 否 |
+| `adjust_bid` 调出价 | `roi` 投放 ROI | 否 |
+| `swap_creative` 换素材 | `ctr` 点击率 | 否 |
+| `issue_coupon` 发券 | `paid_orders` 支付订单数 | 否 |
+| `restock_alert` 补货预警 | `stockout_rate` 断货率 | **是** |
+
+其他「越低越好」的指标也一并反转：`refund_rate`、`return_rate`、`cpc`。
+
+### 33.3 口径
+
+- 基准窗口：执行日前 7 天（`BASELINE_DAYS=7`），**执行日当天不计入**（当天已受动作影响）；
+- 效果窗口：执行日后第 1 天起，3 / 7 / 14 天三个窗口；
+- 数据边界：`data_end = min(库里 MAX(fact_orders.dt), today)`，窗口超出数据范围一律「待观察」；
+- 判定：改善 ≥ **+10%** → 有效；恶化 ≥ 10% → 变差；中间 → 无明显变化；
+  基准为 0 时算不了百分比，但方向明确（断货率 0 → 0.5 = 变差），`delta` 留空并说明原因；
+- 整体结论取**最长的已就绪窗口**（14 天 > 7 天 > 3 天），避免「3 天看着有效、7 天回落」被误读成有效。
+
+### 33.4 存储与接口
+
+- 表 `action_effect(action_id PK, computed_at, day, metric, verdict, delta, windows_json)`；
+  算过的结论落库，动作抽屉第二次打开不重复查库；`refresh=true` 重算。
+- `GET /api/actions/{id}/effect`（登录可见）、`GET /api/effects`（已算过的列表 + 计数）、
+  `POST /api/effects/refresh`（owner，全量重算）。
+- 前端：动作抽屉「实际效果」块，三个窗口一张表（前 7 天 / 执行后 / 变化 / 结论）+ 一句「为什么是这个结论」。
+
+### 33.5 实测（2026-12-01）
+
+用库副本回填三条历史执行（不改演示库）：
+
+| 动作 | 指标 | 3 天 | 7 天 | 14 天 | 整体 |
+|---|---|---|---|---|---|
+| `restock_alert` / SKU0292 / 执行 11-01 | 断货率 | 0 → 0（无明显变化） | 0 → 14.3%（变差） | 0 → 50%（变差） | **变差** |
+| `swap_creative` / SKU0013 / 执行 11-05 | 点击率 | 0.0706 → 0.0706（+0.1%） | +6.8%（无明显变化） | 未走完 | 无明显变化 |
+| `adjust_price` / SKU0012 / 执行 11-10 | 转化率 | +19.2%（有效） | +8.4%（无明显变化） | 未走完 | 无明显变化 |
+
+演示库现有动作执行于 2026-11-21，而库里数据只到 2026-11-18 →
+结论是「待观察」并说明「动作在 11-21 执行，但库里最新数据只到 11-18，还没有效果数据」——
+**这是正确行为，不是缺失**。
+
+### 33.6 诚实边界
+
+- **不是因果**：前后对比会被大盘、促销、季节一起影响；同一窗口如果还有别的动作在执行，效果会混在一起。
+  「变差」不等于「这个动作错了」，只是「这个窗口里没看到改善」。
+- **SKU 级对比很吵**：单 SKU 日销量低，转化率波动大，所以设了 10% 的阈值，阈值以内的变化一律叫「无明显变化」。
+- **只对已执行动作算**：草稿、已批准未执行、已回滚都不算；回滚动作会明确说明「只有已执行的动作才算效果」。
+- **一个动作一个指标**：调价同时影响转化率和客单价，这里只看 `cvr`；多指标联合评估留到下个版本。
+- **没有定时任务**：结论在第一次打开抽屉时算，之后读缓存；要每天自动刷新，得等定时任务（M4）。
+
+## 34. 50 人可用性（M3，2026-12-01）
+
+目标不是「能演示」，是「店里 50 个人同时用不出洋相」。
+
+### 34.1 列表分页
+
+执行台、动作效果、上架草稿、知识库四个列表原来是「最多 50 条」，多了就被截断且没有任何提示。
+现在统一 `limit + offset`，响应带 `total` / `offset` / `has_more`，前端显示「已显示 N / M 条」与「加载更多」。
+动作/效果上限 100 条一页，草稿/知识库 200 条；超出按上限处理，不报错。
+
+### 34.2 并发
+
+| 套件 | 并发 | 请求 | 错误 | P95 | 结论 |
+|---|---|---|---|---|---|
+| mixed（health/overview/query/playbook） | 50 | 200 | 0 | **859.7ms** | 通过（限 3000ms） |
+| heavy（diagnose 热缓存） | 50 | 100 | 0 | **130.9ms** | 通过（限 8000ms） |
+
+重接口在 50 并发下仍是热缓存命中（120s TTL + single-flight），冷缓存的 P95 见 §19.5 / load-report。
+
+### 34.3 防误触
+
+执行、回滚会改店铺状态：按钮改成两步——第一次点变「确认执行？ / 确认回滚？」并出现「取消」，
+第二次点才真的调接口。批准/驳回保持一步（可逆：驳回后还能重新起草）。
+
+### 34.4 边界
+
+- 三态（加载/空/错误）已覆盖列表页；但**没有骨架屏**，慢接口仍是「加载中…」一行字。
+- 50 并发是单进程 + 线程池压出来的；没有多实例，也没有限流。
+- 权限细化（运营只看自己类目）未做：staff 目前能看到全部 SKU。
+
+## 35. 口碑观察与 R6 的边界（2026-12-02）
+
+### 35.1 结论先行
+
+「差评爆发（R6）」在当前的合成数据密度下**不可检出**。这不是阈值没调好，是样本量问题：
+
+| 口径 | GT 命中 | 非 GT 误命中 |
+|---|---|---|
+| 单 SKU 7d vs 28d 两比例 z（现行） | 1/10 | 25 |
+| 类目 / 款式 / 供应商聚合（3 类分组） | 0 | 窗口外 52 |
+| Welch t，14 天窗口且 n≥4 | 2/10 | 27 |
+| Welch t，28 天窗口且 n≥8 | 2/10 | 5 |
+
+密度事实：全店每个 SKU 每周平均 **3.77** 条评价；最少的 SKU0205 180 天只有 11 条。
+7 天窗口 3~4 条，跌 1 分也在噪声里。分组也帮不上忙——300 个 SKU 全在「女装 / 连衣裙」，
+GT 的 10 个 SKU 横跨 5 个款式、5 个供应商，没有任何现成分组能框住它们。
+
+因此 `guard.py` 的 `R6_MIN_REVIEWS=30` 继续保留：宁可不出 R6 卡，也不拿 25 条误命中换 1 条真卡。
+
+### 35.2 降级方案：口碑观察
+
+`GET /api/diagnose/reputation?as_of=&window_days=14&baseline_days=28&limit=10`
+
+- 规则：近 `window_days` 天评价数 ≥ `MIN_REVIEWS=8`，且均分比前 `baseline_days` 天低 ≥ `MIN_DROP=0.40`，
+  基线评价数 ≥ `MIN_BASE_REVIEWS=20`；
+- 输出：`items[{sku_id,title,rating_now,rating_before,drop,reviews_now,reviews_before,text}]`
+  + 固定 `disclaimer`（「这不是诊断结论…」）；
+- 边界：不产出根因、不写 `diagnosis_cards`、不参与排序与回测；窗口 7~60、基线 14~180，越界 400；
+- 位置：诊断页顶部「口碑观察」区块（可收起），无数据时说明门槛，而不是空表。
+
+### 35.3 实测
+
+| 日期 | 条数 | 说明 |
+|---|---|---|
+| 2026-08-20（R6 注入窗口） | 2（SKU0115 4.48→3.92、SKU0143 4.40→4.00） | 都是非 GT；GT 的 10 个 SKU 里只有 SKU0020 在放宽到 5 条时偶尔出现 |
+| 2026-11-17（演示日） | 0 | 演示日不刷噪音 |
+
+### 35.4 诚实边界
+
+1. 这个功能在合成数据上**几乎不出货**，它的价值是「入口」而不是「产出」；
+2. 真实店铺评价密度通常在每 SKU 每周 10~50 条，届时同一套规则才有意义；
+3. 若将来要做真检测，正确方向是**先按批次 / 供应商归组**（色差通常来自同一批货），
+   再在组内做累计检验，而不是继续在单 SKU 上降阈值。
+
+## 36. 可观测小件与模型日预算（2026-12-02）
+
+### 36.1 为什么是「小件」
+
+系统在本机单实例跑，别上 OpenTelemetry / Prometheus —— 需要回答的只有三个问题：
+「现在慢不慢」「刚才那次 500 是哪次」「模型调用会不会被一个人刷爆」。所以只做进程内统计。
+
+### 36.2 请求 ID 与慢请求
+
+- 中间件顺序：`_observe` 在 `_require_login` 之后注册（Starlette 后注册者在外层），
+  所以 401 / 403 同样被计数、同样带请求 ID；
+- `X-Request-ID`：调用方传了就沿用（截断 64 位），否则生成 12 位十六进制；
+- 慢阈值 `SLOW_MS=1000`，慢请求写 WARNING 日志：`slow request id=... METHOD path Xms status=...`；
+- `/api/health` 的 `observability` 字段：`requests / errors / slow / error_rate / slow_rate /
+  p95_ms / recent_slow[≤20] / uptime_s`；只统计 5xx 为 error，4xx 不算（用户输错不是系统故障）。
+
+边界：计数在进程内，重启归零；p95 是最近 500 次请求的近似值，不是全量分位。
+
+### 36.3 模型日预算
+
+表 `llm_usage(day, actor, calls, prompt_tokens, completion_tokens, updated_at, PK(day,actor))`。
+
+| 配置 | 默认 | 含义 |
+|---|---|---|
+| `LLM_BUDGET_ENABLED` | true | 关掉就完全不限（调试用） |
+| `LLM_DAILY_USER_CALLS` | 50 | 每人每天真实调用次数；0 = 不限 |
+| `LLM_DAILY_TOTAL_CALLS` | 800 | 全店每天总次数；0 = 不限 |
+
+- 只在**真实调用**前 `reserve`（`BEGIN IMMEDIATE` 内读改写，单进程也防并发抢）；
+  缓存命中不计次 —— 缓存是省钱，不该惩罚；
+- 超额抛 `BudgetExceeded`，`llm.chat` 转成 `LLMError`，于是规划器 / 报告叙述 / 知识库问答
+  全部落到既有的「回退规则版」路径，用户看到的是「这次用规则版」，不是报错；
+- 操作人来自登录会话（中间件写 `budget.ACTOR` contextvar，`anyio` 会把它复制进工具线程）；
+- `GET /api/llm/usage` 返回 `{day, actor, calls, total_calls, remaining_user, remaining_total,
+  by_actor[]}`。
+
+边界：额度按自然日（服务器本地时区）重置；同一人换浏览器不换额度；不做「购买额外额度」。
+
+### 36.4 实测
+
+| 项 | 结果 |
+|---|---|
+| `X-Request-ID` 回写 | 传入 `abc123def456` → 响应头同值；不传 → 12 位 |
+| 慢请求 | 1.5s 请求被计入 `slow`，`recent_slow[0].path` 正确，日志出现 `slow request` |
+| 5xx 计数 | 500 计 error，404 不计 |
+| 预算：单用户 | 限额 2，第 3 次抛 `BudgetExceeded`，其他人不受影响 |
+| 预算：全店 | 限额 2，第三人被挡，提示「全店」 |
+| 预算：跨天 | 12-02 用满，12-03 重新可用 |
+| 预算：token | 两次记账 120+80 / 40+10 → prompt 200、completion 50，`calls` 仍为 1 |
+| 超额在链路上的表现 | `llm.chat` 抛 `LLMError`（不是 `BudgetExceeded`），且**不发请求** |
+

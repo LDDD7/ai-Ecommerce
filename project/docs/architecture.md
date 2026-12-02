@@ -42,6 +42,7 @@
 | **读与写分离** | 诊断、查数、检索只读；写库只有 `ingest`（导数据）和 `actions`（执行动作）两个入口 | `metrics/compiler.py` 用 `mode=ro` + `PRAGMA query_only`；`actions/execute.py` 是唯一改 `store_state` 的地方 |
 | **模型不改事实** | 模型只能产「计划」「解释」「反方意见」，数字与置信度由规则算 | `orchestrator/planner.py` 白名单校验、`narrator.py` 数字白名单、`critic_llm.py` 置信度地板 |
 | **结论必须带证据** | 没有证据的假设不进诊断卡 | `diagnose/evidence.py`、`diagnosis.py` 的「证据不全即丢卡」 |
+| **两域隔离** | Studio 只依赖 kernel；分析域只能经 `app.studio.ports` 的两个入口调 Studio | `tests/test_domain_boundaries.py` 用 AST 扫 import，越界即红 |
 
 ## 3. 模块地图
 
@@ -55,8 +56,9 @@
 | `app/retrieval/` | 1.1k | FTS5(trigram) + bge-m3 向量 + RRF + 三级重排 | `fts.py`、`embed.py`、`rrf.py`、`rerank.py` |
 | `app/vision/` | 1.3k | 主图属性抽取（mock/vlm）、同行对比、素材问题折算 | `inspector.py`、`compare.py`、`material.py` |
 | `app/creative/` | 1.8k | 创意工单：本地改图 / 百炼生图、文案、合规 | `local.py`、`dashscope.py`、`service.py` |
+| `app/studio/` | 3.1k | **生产域**：工单 / 素材 / 质检 / 文案 / 合规 / 上架草稿 / 知识库（读文件 + 切块 + 带引用问答）；只依赖 kernel，分析域经 `ports.py` 调用 | `schema.py`、`store.py`、`ports.py`、`agents/`、`media/`、`service.py`、`api.py` |
 | `app/actions/` | 1.8k | 五类动作：定义、校验、mock 执行、回滚、审计 | `schema.py`、`execute.py`、`store.py`、`plan.py` |
-| `app/ingest/` | 1.7k | 数据接入：canonical 字段、表头识别、质量闸、幂等入库、撤销 | `canonical.py`、`detect.py`、`quality.py`、`store.py` |
+| `app/ingest/` | 1.7k | 数据接入：canonical 字段、表头识别、映射模板、质量闸、幂等入库、撤销、数据体检、平台直连（`remote/`：YAML 配置 + 四种翻页 + 字段映射） | `canonical.py`、`detect.py`、`templates.py`、`quality.py`、`store.py`、`health.py` |
 | `app/orchestrator/` | 1.7k | 意图、规划（规则/模型）、工具白名单、报告、SSE 执行器 | `intents.py`、`planner.py`、`runner.py`、`narrator.py` |
 | `app/promo/` | 0.4k | 促销日历 → `dim_date.is_promo` | `store.py` |
 | `app/query/` | 0.3k | 自然语言 → QuerySpec（模型出 JSON、规则兜底） | `nl.py` |
@@ -123,12 +125,15 @@ diagnose（SKU 级卡）
 ```
 文件（CSV/XLSX）
    └─ loaders：编码探测、分隔符嗅探、表头定位
-        └─ detect：别名精确 0.95 / 包含 0.80 / 内容形态 0.60 → 选数据集 + 字段映射
-             └─ quality：可解析率、金额恒等式、重复率、断档 → pass/warn/reject
-                  └─ preview（落 token，不动库）
-                       └─ commit：diff（新增/变更/无变化）→ 有变更要 409 确认
-                            └─ 单事务写入 + 整库备份 + ingest_run + 可撤销
+        └─ templates：按表头相似度推荐已保存的映射（Jaccard ≥ 0.5），也可手动选
+             └─ detect：别名精确 0.95 / 包含 0.80 / 内容形态 0.60 → 选数据集 + 字段映射
+                  └─ quality：可解析率、金额恒等式、重复率、断档 → pass/warn/reject
+                       └─ preview（落 token，不动库）
+                            └─ commit：diff（新增/变更/无变化）→ 有变更要 409 确认
+                                 └─ 单事务写入 + 整库备份 + ingest_run + 可撤销
 ```
+
+映射优先级：**界面手改 > 选中模板 > 自动识别**。模板是「一次识别、长期复用」的抓手——同一平台每月导出的表头通常不变，选中模板即可跳过人工确认。用错了数据集会直接 400，不会静默按错映射入库。
 
 ### 4.6 动作闭环
 

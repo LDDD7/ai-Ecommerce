@@ -91,6 +91,25 @@ def available() -> bool:
     return _load() is not None
 
 
+def preload() -> bool:
+    """把模型提前加载好（给启动时的后台预热线程用）。
+
+    bge-m3 首次加载要十几秒，如果等用户第一次检索时再加载，
+    第一次点「问诊 / 策略」会像卡死。放在后台线程里预热，
+    加载失败也不影响服务：检索会自动退回 FTS。
+    """
+    return _load() is not None
+
+
+def ready() -> bool:
+    """模型是否已经加载好——**不会触发加载**。
+
+    检索路径用它来决定「这次要不要走向量」：预热还没完成时先只用 FTS，
+    宁可这次召回差一点，也不让用户等十几秒。
+    """
+    return _MODEL is not None
+
+
 def reset_cache() -> None:
     """测试用：清掉单例与失败标记。"""
     global _MODEL, _FAILED

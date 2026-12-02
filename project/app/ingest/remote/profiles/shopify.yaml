@@ -1,0 +1,98 @@
+# Shopify Admin REST —— 只读拉订单与商品。
+#
+# 准备：在 Shopify 后台建一个自建 App（Settings → Apps → Develop apps），
+# 给 read_orders / read_products 权限，拿到 Admin API access token。
+# 门槛最低的直连平台：不需要审核，店铺管理员自己就能建。
+id: shopify
+label: Shopify
+version: 1
+base_url: https://{shop}
+docs: https://shopify.dev/docs/api/admin-rest
+note: 需要自建 App 的 Admin API token（read_orders / read_products）；只读。
+vars:
+  - name: shop
+    label: 店铺域名
+    required: true
+    example: your-shop.myshopify.com
+secrets:
+  - name: access_token
+    label: Admin API access token
+    required: true
+datasets:
+  orders:
+    path: /admin/api/2024-10/orders.json
+    method: GET
+    auth:
+      type: header
+      name: X-Shopify-Access-Token
+      secret: access_token
+    params:
+      status: any
+    items_path: orders
+    time_filter:
+      param: created_at_min
+      until_param: created_at_max
+    pagination:
+      type: link
+      page_size: 250
+      max_pages: 20
+    explode:
+      path: line_items
+      max_items: 200
+    fields:
+      # 一单多 SKU → 每行一个明细，order_id 用「订单号-SKU」保证唯一；
+      # 没有 SKU 的商品退回 variant_id，两处都空才算坏行。
+      order_id:
+        format: "{parent.id}-{item.sku}"
+        fallback_format: "{parent.id}-{item.variant_id}"
+        type: str
+      dt:
+        from: parent.created_at
+        type: date
+      sku_id:
+        from: [item.sku, item.variant_id]
+        type: str
+      qty:
+        from: item.quantity
+        type: int
+        default: 1
+      unit_price:
+        from: item.price
+        type: money
+      pay_amount:
+        from: parent.subtotal_price
+        type: money
+      discount:
+        from: parent.total_discounts
+        type: money
+        default: 0
+      status:
+        const: paid
+  products:
+    path: /admin/api/2024-10/products.json
+    method: GET
+    auth:
+      type: header
+      name: X-Shopify-Access-Token
+      secret: access_token
+    items_path: products
+    pagination:
+      type: link
+      page_size: 250
+      max_pages: 20
+    fields:
+      sku_id:
+        from: id
+        type: str
+      title:
+        from: title
+        type: str
+      price_tag:
+        from: variants.0.price
+        type: money
+      style:
+        from: product_type
+        type: str
+        default: 未分类
+      supplier:
+        const: shopify
